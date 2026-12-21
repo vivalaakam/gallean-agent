@@ -19,6 +19,12 @@ pub struct ActRequest {
     pub battle_unit: Option<i32>,
     pub stacks: Vec<StackView>,
     pub cities: Vec<CityView>,
+    pub buildings: Vec<BuildingView>,
+    pub ruins: Vec<RuinView>,
+    pub leader_upgrade: Option<LeaderUpgradeView>,
+    pub hotseat_turn: Option<HotseatTurnView>,
+    pub reward: Option<String>,
+    pub dialog: Option<DialogView>,
     pub battle_units: Vec<BattleUnitView>,
     pub commands: Vec<Command>,
 }
@@ -54,16 +60,69 @@ pub struct UnitView {
     pub id: String,
     pub definition: String,
     pub hp: i32,
+    pub max_hp: i32,
     pub level: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CityView {
     pub id: String,
+    pub name: String,
     pub owner: i32,
     pub x: i32,
     pub y: i32,
+    pub entrance_x: i32,
+    pub entrance_y: i32,
     pub own: bool,
+    pub units: Vec<UnitView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildingView {
+    pub id: String,
+    pub name: String,
+    pub cost: String,
+    pub acquired: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuinView {
+    pub id: String,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaderUpgradeView {
+    pub stack: String,
+    pub leader: String,
+    pub level: i32,
+    pub pending: i32,
+    pub options: Vec<LeaderUpgradeOptionView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaderUpgradeOptionView {
+    pub upgrade: String,
+    pub name: String,
+    pub description: String,
+    pub recommended: bool,
+    pub available: bool,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotseatTurnView {
+    pub player_id: i32,
+    pub lord_name: String,
+    pub race_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialogView {
+    pub speaker: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +130,8 @@ pub struct BattleUnitView {
     pub id: i32,
     pub side: Side,
     pub own: bool,
+    pub line: i32,
+    pub flank: i32,
     pub hp: i32,
     pub max_hp: i32,
     pub level: i32,
@@ -94,6 +155,21 @@ impl std::fmt::Display for Side {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnitGroup {
+    Stack(String),
+    City(String),
+}
+
+impl std::fmt::Display for UnitGroup {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UnitGroup::Stack(id) => write!(formatter, "stack {id}"),
+            UnitGroup::City(id) => write!(formatter, "city {id}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     EndTurn,
     MoveStack {
@@ -104,6 +180,39 @@ pub enum Command {
     ExitStack {
         stack: String,
     },
+    HealUnit {
+        unit: String,
+        group: UnitGroup,
+    },
+    ResurrectUnit {
+        unit: String,
+        group: UnitGroup,
+    },
+    Build {
+        building: String,
+        title: String,
+        cost: String,
+    },
+    AttackStack {
+        stack: String,
+        target: String,
+    },
+    AttackRuin {
+        stack: String,
+        target: String,
+    },
+    LearnLeaderUpgrade {
+        stack: String,
+        upgrade: String,
+        title: String,
+    },
+    PostponeLeaderUpgrade {
+        stack: String,
+    },
+    OpenLeaderUpgrade {
+        stack: String,
+    },
+    ContinueHotseatTurn,
     Defend {
         unit: i32,
     },
@@ -135,6 +244,37 @@ impl std::fmt::Display for Command {
             Command::EndTurn => formatter.write_str("end turn"),
             Command::MoveStack { stack, x, y } => write!(formatter, "move {stack} to {x},{y}"),
             Command::ExitStack { stack } => write!(formatter, "exit {stack}"),
+            Command::HealUnit { unit, group } => write!(formatter, "heal {unit} in {group}"),
+            Command::ResurrectUnit { unit, group } => {
+                write!(formatter, "resurrect {unit} in {group}")
+            }
+            Command::Build {
+                building,
+                title,
+                cost,
+            } => {
+                if cost.is_empty() {
+                    write!(formatter, "build {title} ({building})")
+                } else {
+                    write!(formatter, "build {title} for {cost} ({building})")
+                }
+            }
+            Command::AttackStack { stack, target } => {
+                write!(formatter, "attack {stack} -> {target}")
+            }
+            Command::AttackRuin { stack, target } => {
+                write!(formatter, "attack {stack} -> ruin {target}")
+            }
+            Command::LearnLeaderUpgrade { upgrade, title, .. } => {
+                write!(formatter, "learn {title} ({upgrade})")
+            }
+            Command::PostponeLeaderUpgrade { stack } => {
+                write!(formatter, "postpone leader upgrade for {stack}")
+            }
+            Command::OpenLeaderUpgrade { stack } => {
+                write!(formatter, "open leader upgrade for {stack}")
+            }
+            Command::ContinueHotseatTurn => formatter.write_str("continue hotseat turn"),
             Command::Defend { unit } => write!(formatter, "defend {unit}"),
             Command::Wait { unit } => write!(formatter, "wait {unit}"),
             Command::Skip { unit } => write!(formatter, "skip {unit}"),
@@ -153,7 +293,7 @@ impl std::fmt::Display for Command {
     }
 }
 
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 9;
 pub const MAX_STRING: usize = 1024;
 pub const MAX_COMMANDS: usize = 65_535;
 

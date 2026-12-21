@@ -26,14 +26,60 @@ fn choose_world(request: &ActRequest) -> u16 {
         .filter(|stack| !stack.own)
         .map(|stack| (stack.x, stack.y))
         .collect();
+    let recommended_upgrade = request.leader_upgrade.as_ref().and_then(|upgrade| {
+        upgrade
+            .options
+            .iter()
+            .find(|option| option.recommended && option.available)
+            .map(|option| option.upgrade.as_str())
+    });
     let mut best_move: Option<(u16, i32)> = None;
+    let mut attack: Option<u16> = None;
+    let mut attack_ruin: Option<u16> = None;
     let mut exit: Option<u16> = None;
     let mut end_turn: Option<u16> = None;
+    let mut continue_hotseat: Option<u16> = None;
+    let mut learn_recommended: Option<u16> = None;
+    let mut learn_upgrade: Option<u16> = None;
+    let mut postpone_upgrade: Option<u16> = None;
+    let mut confirm: Option<u16> = None;
     let mut moves = 0u16;
 
     for (position, command) in request.commands.iter().enumerate() {
         let index = position as u16;
         match command {
+            Command::ContinueHotseatTurn => {
+                continue_hotseat.get_or_insert(index);
+            }
+            Command::LearnLeaderUpgrade { upgrade, .. } => {
+                if recommended_upgrade == Some(upgrade.as_str()) {
+                    learn_recommended.get_or_insert(index);
+                } else {
+                    learn_upgrade.get_or_insert(index);
+                }
+            }
+            Command::PostponeLeaderUpgrade { .. } => {
+                postpone_upgrade.get_or_insert(index);
+            }
+            Command::Confirm => {
+                confirm.get_or_insert(index);
+            }
+            Command::AttackStack { stack, .. }
+                if request
+                    .stacks
+                    .iter()
+                    .any(|view| view.id == *stack && view.own) =>
+            {
+                attack.get_or_insert(index);
+            }
+            Command::AttackRuin { stack, .. }
+                if request
+                    .stacks
+                    .iter()
+                    .any(|view| view.id == *stack && view.own) =>
+            {
+                attack_ruin.get_or_insert(index);
+            }
             Command::MoveStack { stack, x, y }
                 if !enemies.is_empty()
                     && request
@@ -59,10 +105,24 @@ fn choose_world(request: &ActRequest) -> u16 {
         }
     }
 
-    let (index, distance, reason) = if let Some((index, distance)) = best_move {
+    let (index, distance, reason) = if let Some(index) = continue_hotseat {
+        (index, None, "continue_hotseat")
+    } else if let Some(index) = learn_recommended {
+        (index, None, "learn_recommended")
+    } else if let Some(index) = learn_upgrade {
+        (index, None, "learn_leader_upgrade")
+    } else if let Some(index) = postpone_upgrade {
+        (index, None, "postpone_leader_upgrade")
+    } else if let Some(index) = attack {
+        (index, None, "attack_enemy")
+    } else if let Some(index) = attack_ruin {
+        (index, None, "attack_ruin")
+    } else if let Some((index, distance)) = best_move {
         (index, Some(distance), "nearest_enemy")
     } else if let Some(index) = exit {
         (index, None, "exit_city")
+    } else if let Some(index) = confirm {
+        (index, None, "confirm")
     } else if let Some(index) = end_turn {
         (index, None, "end_turn")
     } else {
@@ -257,6 +317,12 @@ mod tests {
             battle_unit: None,
             stacks,
             cities: vec![],
+            buildings: vec![],
+            ruins: vec![],
+            leader_upgrade: None,
+            hotseat_turn: None,
+            reward: None,
+            dialog: None,
             battle_units: vec![],
             commands,
         }
@@ -337,6 +403,115 @@ mod tests {
     }
 
     #[test]
+    fn attacks_an_unexplored_ruin() {
+        let request = world(
+            vec![
+                Command::EndTurn,
+                Command::MoveStack {
+                    stack: "hero".into(),
+                    x: 3,
+                    y: 0,
+                },
+                Command::AttackRuin {
+                    stack: "hero".into(),
+                    target: "ruin1".into(),
+                },
+            ],
+            vec![own("hero", 1, 0)],
+        );
+        assert_eq!(choose(&request).unwrap(), 2);
+    }
+
+    #[test]
+    fn attacks_an_enemy_before_walking_toward_it() {
+        let request = world(
+            vec![
+                Command::EndTurn,
+                Command::MoveStack {
+                    stack: "hero".into(),
+                    x: 3,
+                    y: 0,
+                },
+                Command::AttackStack {
+                    stack: "hero".into(),
+                    target: "enemy".into(),
+                },
+            ],
+            vec![
+                own("hero", 1, 0),
+                StackView {
+                    id: "enemy".into(),
+                    owner: 2,
+                    x: 4,
+                    y: 0,
+                    movement: 0,
+                    own: false,
+                    units: vec![],
+                },
+            ],
+        );
+        assert_eq!(choose(&request).unwrap(), 2);
+    }
+
+    #[test]
+    fn chooses_the_recommended_leader_upgrade() {
+        let mut request = world(
+            vec![
+                Command::PostponeLeaderUpgrade {
+                    stack: "hero".into(),
+                },
+                Command::LearnLeaderUpgrade {
+                    stack: "hero".into(),
+                    upgrade: "other".into(),
+                    title: "Other".into(),
+                },
+                Command::LearnLeaderUpgrade {
+                    stack: "hero".into(),
+                    upgrade: "banner".into(),
+                    title: "Banner".into(),
+                },
+            ],
+            vec![own("hero", 1, 0)],
+        );
+        request.leader_upgrade = Some(LeaderUpgradeView {
+            stack: "hero".into(),
+            leader: "Hero".into(),
+            level: 2,
+            pending: 1,
+            options: vec![LeaderUpgradeOptionView {
+                upgrade: "banner".into(),
+                name: "Banner".into(),
+                description: String::new(),
+                recommended: true,
+                available: true,
+                error: String::new(),
+            }],
+        });
+        assert_eq!(choose(&request).unwrap(), 2);
+    }
+
+    #[test]
+    fn continues_a_hotseat_turn() {
+        let mut request = world(
+            vec![Command::EndTurn, Command::ContinueHotseatTurn],
+            vec![own("hero", 1, 0)],
+        );
+        request.hotseat_turn = Some(HotseatTurnView {
+            player_id: 2,
+            lord_name: "Lord".into(),
+            race_name: "Undead Hordes".into(),
+        });
+        assert_eq!(choose(&request).unwrap(), 1);
+    }
+
+    #[test]
+    fn confirms_a_reward() {
+        let mut request = world(vec![Command::Confirm], vec![]);
+        request.reward = Some("You are victorious!\nGold 200".into());
+        assert_eq!(choose(&request).unwrap(), 0);
+    }
+
+    #[test]
     fn attacks_the_weakest_enemy() {
         let request = ActRequest {
             version: VERSION,
@@ -352,11 +527,19 @@ mod tests {
             battle_unit: Some(1),
             stacks: vec![],
             cities: vec![],
+            buildings: vec![],
+            ruins: vec![],
+            leader_upgrade: None,
+            hotseat_turn: None,
+            reward: None,
+            dialog: None,
             battle_units: vec![
                 BattleUnitView {
                     id: 1,
                     side: Side::Attacker,
                     own: true,
+                    line: 0,
+                    flank: 0,
                     hp: 100,
                     max_hp: 100,
                     level: 1,
@@ -367,6 +550,8 @@ mod tests {
                     id: 2,
                     side: Side::Defender,
                     own: false,
+                    line: 0,
+                    flank: 0,
                     hp: 40,
                     max_hp: 40,
                     level: 1,
@@ -377,6 +562,8 @@ mod tests {
                     id: 3,
                     side: Side::Defender,
                     own: false,
+                    line: 0,
+                    flank: 0,
                     hp: 10,
                     max_hp: 30,
                     level: 1,

@@ -2,7 +2,7 @@
 //!
 //! Request: `GLAG`, version u16, kind u8 = 1, phase u8 (1 world, 2 battle),
 //! player i32, turn i32, six resource i32s, battle unit i32 (`-1` if none),
-//! then counted stacks, cities, battle units, and commands.
+//! then counted stacks, cities, buildings, ruins, battle units, and commands.
 //! Strings are u16 length plus UTF-8. Command opcode follows the index u16.
 //! Response: `GLAG`, version u16, kind u8 = 2, pad u8 = 0, command index u16.
 
@@ -22,6 +22,15 @@ const ATTACK_UNIT: u8 = 6;
 const ATTACK_TILE: u8 = 7;
 const EXIT_STACK: u8 = 8;
 const CONFIRM: u8 = 9;
+const HEAL_UNIT: u8 = 10;
+const RESURRECT_UNIT: u8 = 11;
+const BUILD: u8 = 12;
+const ATTACK_STACK: u8 = 13;
+const ATTACK_RUIN: u8 = 14;
+const LEARN_LEADER_UPGRADE: u8 = 15;
+const POSTPONE_LEADER_UPGRADE: u8 = 16;
+const OPEN_LEADER_UPGRADE: u8 = 17;
+const CONTINUE_HOTSEAT_TURN: u8 = 18;
 
 pub fn encode_request(request: &ActRequest) -> ProtocolResult<Vec<u8>> {
     if request.commands.len() > MAX_COMMANDS {
@@ -58,16 +67,43 @@ pub fn encode_request(request: &ActRequest) -> ProtocolResult<Vec<u8>> {
     write_count(&mut out, request.cities.len())?;
     for city in &request.cities {
         write_string(&mut out, &city.id)?;
+        write_string(&mut out, &city.name)?;
         write_i32(&mut out, city.owner);
         write_i32(&mut out, city.x);
         write_i32(&mut out, city.y);
+        write_i32(&mut out, city.entrance_x);
+        write_i32(&mut out, city.entrance_y);
         out.push(u8::from(city.own));
+        write_count(&mut out, city.units.len())?;
+        for unit in &city.units {
+            write_unit(&mut out, unit)?;
+        }
     }
+    write_count(&mut out, request.buildings.len())?;
+    for building in &request.buildings {
+        write_string(&mut out, &building.id)?;
+        write_string(&mut out, &building.name)?;
+        write_string(&mut out, &building.cost)?;
+        out.push(u8::from(building.acquired));
+    }
+    write_count(&mut out, request.ruins.len())?;
+    for ruin in &request.ruins {
+        write_string(&mut out, &ruin.id)?;
+        write_string(&mut out, &ruin.name)?;
+        write_i32(&mut out, ruin.x);
+        write_i32(&mut out, ruin.y);
+    }
+    write_leader_upgrade(&mut out, request.leader_upgrade.as_ref())?;
+    write_hotseat_turn(&mut out, request.hotseat_turn.as_ref())?;
+    write_reward(&mut out, request.reward.as_deref())?;
+    write_dialog(&mut out, request.dialog.as_ref())?;
     write_count(&mut out, request.battle_units.len())?;
     for unit in &request.battle_units {
         write_i32(&mut out, unit.id);
         out.push(side_byte(unit.side));
         out.push(u8::from(unit.own));
+        write_i32(&mut out, unit.line);
+        write_i32(&mut out, unit.flank);
         write_i32(&mut out, unit.hp);
         write_i32(&mut out, unit.max_hp);
         write_i32(&mut out, unit.level);
@@ -132,14 +168,55 @@ pub fn decode_request(bytes: &[u8]) -> ProtocolResult<ActRequest> {
     let city_count = cursor.u16()? as usize;
     let mut cities = Vec::with_capacity(city_count);
     for _ in 0..city_count {
+        let id = cursor.string()?;
+        let name = cursor.string()?;
+        let owner = cursor.i32()?;
+        let x = cursor.i32()?;
+        let y = cursor.i32()?;
+        let entrance_x = cursor.i32()?;
+        let entrance_y = cursor.i32()?;
+        let own = cursor.u8()? != 0;
+        let unit_count = cursor.u16()? as usize;
+        let mut units = Vec::with_capacity(unit_count);
+        for _ in 0..unit_count {
+            units.push(read_unit(&mut cursor)?);
+        }
         cities.push(CityView {
-            id: cursor.string()?,
-            owner: cursor.i32()?,
-            x: cursor.i32()?,
-            y: cursor.i32()?,
-            own: cursor.u8()? != 0,
+            id,
+            name,
+            owner,
+            x,
+            y,
+            entrance_x,
+            entrance_y,
+            own,
+            units,
         });
     }
+    let building_count = cursor.u16()? as usize;
+    let mut buildings = Vec::with_capacity(building_count);
+    for _ in 0..building_count {
+        buildings.push(BuildingView {
+            id: cursor.string()?,
+            name: cursor.string()?,
+            cost: cursor.string()?,
+            acquired: cursor.u8()? != 0,
+        });
+    }
+    let ruin_count = cursor.u16()? as usize;
+    let mut ruins = Vec::with_capacity(ruin_count);
+    for _ in 0..ruin_count {
+        ruins.push(RuinView {
+            id: cursor.string()?,
+            name: cursor.string()?,
+            x: cursor.i32()?,
+            y: cursor.i32()?,
+        });
+    }
+    let leader_upgrade = read_leader_upgrade(&mut cursor)?;
+    let hotseat_turn = read_hotseat_turn(&mut cursor)?;
+    let reward = read_reward(&mut cursor)?;
+    let dialog = read_dialog(&mut cursor)?;
     let battle_count = cursor.u16()? as usize;
     let mut battle_units = Vec::with_capacity(battle_count);
     for _ in 0..battle_count {
@@ -147,6 +224,8 @@ pub fn decode_request(bytes: &[u8]) -> ProtocolResult<ActRequest> {
             id: cursor.i32()?,
             side: parse_side(cursor.u8()?)?,
             own: cursor.u8()? != 0,
+            line: cursor.i32()?,
+            flank: cursor.i32()?,
             hp: cursor.i32()?,
             max_hp: cursor.i32()?,
             level: cursor.i32()?,
@@ -183,6 +262,12 @@ pub fn decode_request(bytes: &[u8]) -> ProtocolResult<ActRequest> {
         battle_unit,
         stacks,
         cities,
+        buildings,
+        ruins,
+        leader_upgrade,
+        hotseat_turn,
+        reward,
+        dialog,
         battle_units,
         commands,
     })
@@ -255,6 +340,55 @@ fn write_command(out: &mut Vec<u8>, command: &Command) -> ProtocolResult<()> {
             out.push(EXIT_STACK);
             write_string(out, stack)?;
         }
+        Command::HealUnit { unit, group } => {
+            out.push(HEAL_UNIT);
+            write_string(out, unit)?;
+            write_group(out, group)?;
+        }
+        Command::ResurrectUnit { unit, group } => {
+            out.push(RESURRECT_UNIT);
+            write_string(out, unit)?;
+            write_group(out, group)?;
+        }
+        Command::Build {
+            building,
+            title,
+            cost,
+        } => {
+            out.push(BUILD);
+            write_string(out, building)?;
+            write_string(out, title)?;
+            write_string(out, cost)?;
+        }
+        Command::AttackStack { stack, target } => {
+            out.push(ATTACK_STACK);
+            write_string(out, stack)?;
+            write_string(out, target)?;
+        }
+        Command::AttackRuin { stack, target } => {
+            out.push(ATTACK_RUIN);
+            write_string(out, stack)?;
+            write_string(out, target)?;
+        }
+        Command::LearnLeaderUpgrade {
+            stack,
+            upgrade,
+            title,
+        } => {
+            out.push(LEARN_LEADER_UPGRADE);
+            write_string(out, stack)?;
+            write_string(out, upgrade)?;
+            write_string(out, title)?;
+        }
+        Command::PostponeLeaderUpgrade { stack } => {
+            out.push(POSTPONE_LEADER_UPGRADE);
+            write_string(out, stack)?;
+        }
+        Command::OpenLeaderUpgrade { stack } => {
+            out.push(OPEN_LEADER_UPGRADE);
+            write_string(out, stack)?;
+        }
+        Command::ContinueHotseatTurn => out.push(CONTINUE_HOTSEAT_TURN),
         Command::Confirm => out.push(CONFIRM),
     }
     Ok(())
@@ -293,15 +427,187 @@ fn read_command(cursor: &mut Cursor<'_>) -> ProtocolResult<Command> {
         EXIT_STACK => Command::ExitStack {
             stack: cursor.string()?,
         },
+        HEAL_UNIT => Command::HealUnit {
+            unit: cursor.string()?,
+            group: read_group(cursor)?,
+        },
+        RESURRECT_UNIT => Command::ResurrectUnit {
+            unit: cursor.string()?,
+            group: read_group(cursor)?,
+        },
+        BUILD => Command::Build {
+            building: cursor.string()?,
+            title: cursor.string()?,
+            cost: cursor.string()?,
+        },
+        ATTACK_STACK => Command::AttackStack {
+            stack: cursor.string()?,
+            target: cursor.string()?,
+        },
+        ATTACK_RUIN => Command::AttackRuin {
+            stack: cursor.string()?,
+            target: cursor.string()?,
+        },
+        LEARN_LEADER_UPGRADE => Command::LearnLeaderUpgrade {
+            stack: cursor.string()?,
+            upgrade: cursor.string()?,
+            title: cursor.string()?,
+        },
+        POSTPONE_LEADER_UPGRADE => Command::PostponeLeaderUpgrade {
+            stack: cursor.string()?,
+        },
+        OPEN_LEADER_UPGRADE => Command::OpenLeaderUpgrade {
+            stack: cursor.string()?,
+        },
+        CONTINUE_HOTSEAT_TURN => Command::ContinueHotseatTurn,
         CONFIRM => Command::Confirm,
         _ => return Err(fail("unknown command")),
     })
+}
+
+fn write_leader_upgrade(
+    out: &mut Vec<u8>,
+    upgrade: Option<&LeaderUpgradeView>,
+) -> ProtocolResult<()> {
+    let Some(upgrade) = upgrade else {
+        out.push(0);
+        return Ok(());
+    };
+    out.push(1);
+    write_string(out, &upgrade.stack)?;
+    write_string(out, &upgrade.leader)?;
+    write_i32(out, upgrade.level);
+    write_i32(out, upgrade.pending);
+    write_count(out, upgrade.options.len())?;
+    for option in &upgrade.options {
+        write_string(out, &option.upgrade)?;
+        write_string(out, &option.name)?;
+        write_string(out, &option.description)?;
+        out.push(u8::from(option.recommended));
+        out.push(u8::from(option.available));
+        write_string(out, &option.error)?;
+    }
+    Ok(())
+}
+
+fn read_leader_upgrade(cursor: &mut Cursor<'_>) -> ProtocolResult<Option<LeaderUpgradeView>> {
+    if cursor.u8()? == 0 {
+        return Ok(None);
+    }
+    let stack = cursor.string()?;
+    let leader = cursor.string()?;
+    let level = cursor.i32()?;
+    let pending = cursor.i32()?;
+    let option_count = cursor.u16()? as usize;
+    if option_count > MAX_COMMANDS {
+        return Err(fail("too many options"));
+    }
+    let mut options = Vec::with_capacity(option_count);
+    for _ in 0..option_count {
+        options.push(LeaderUpgradeOptionView {
+            upgrade: cursor.string()?,
+            name: cursor.string()?,
+            description: cursor.string()?,
+            recommended: cursor.u8()? != 0,
+            available: cursor.u8()? != 0,
+            error: cursor.string()?,
+        });
+    }
+    Ok(Some(LeaderUpgradeView {
+        stack,
+        leader,
+        level,
+        pending,
+        options,
+    }))
+}
+
+fn write_hotseat_turn(out: &mut Vec<u8>, turn: Option<&HotseatTurnView>) -> ProtocolResult<()> {
+    let Some(turn) = turn else {
+        out.push(0);
+        return Ok(());
+    };
+    out.push(1);
+    write_i32(out, turn.player_id);
+    write_string(out, &turn.lord_name)?;
+    write_string(out, &turn.race_name)?;
+    Ok(())
+}
+
+fn read_hotseat_turn(cursor: &mut Cursor<'_>) -> ProtocolResult<Option<HotseatTurnView>> {
+    if cursor.u8()? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(HotseatTurnView {
+        player_id: cursor.i32()?,
+        lord_name: cursor.string()?,
+        race_name: cursor.string()?,
+    }))
+}
+
+fn write_reward(out: &mut Vec<u8>, reward: Option<&str>) -> ProtocolResult<()> {
+    let Some(reward) = reward else {
+        out.push(0);
+        return Ok(());
+    };
+    out.push(1);
+    write_string(out, reward)
+}
+
+fn read_reward(cursor: &mut Cursor<'_>) -> ProtocolResult<Option<String>> {
+    if cursor.u8()? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(cursor.string()?))
+}
+
+fn write_dialog(out: &mut Vec<u8>, dialog: Option<&DialogView>) -> ProtocolResult<()> {
+    let Some(dialog) = dialog else {
+        out.push(0);
+        return Ok(());
+    };
+    out.push(1);
+    write_string(out, &dialog.speaker)?;
+    write_string(out, &dialog.text)
+}
+
+fn read_dialog(cursor: &mut Cursor<'_>) -> ProtocolResult<Option<DialogView>> {
+    if cursor.u8()? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(DialogView {
+        speaker: cursor.string()?,
+        text: cursor.string()?,
+    }))
+}
+
+fn write_group(out: &mut Vec<u8>, group: &UnitGroup) -> ProtocolResult<()> {
+    match group {
+        UnitGroup::Stack(id) => {
+            out.push(0);
+            write_string(out, id)?;
+        }
+        UnitGroup::City(id) => {
+            out.push(1);
+            write_string(out, id)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_group(cursor: &mut Cursor<'_>) -> ProtocolResult<UnitGroup> {
+    match cursor.u8()? {
+        0 => Ok(UnitGroup::Stack(cursor.string()?)),
+        1 => Ok(UnitGroup::City(cursor.string()?)),
+        _ => Err(fail("unknown unit group")),
+    }
 }
 
 fn write_unit(out: &mut Vec<u8>, unit: &UnitView) -> ProtocolResult<()> {
     write_string(out, &unit.id)?;
     write_string(out, &unit.definition)?;
     write_i32(out, unit.hp);
+    write_i32(out, unit.max_hp);
     write_i32(out, unit.level);
     Ok(())
 }
@@ -311,6 +617,7 @@ fn read_unit(cursor: &mut Cursor<'_>) -> ProtocolResult<UnitView> {
         id: cursor.string()?,
         definition: cursor.string()?,
         hp: cursor.i32()?,
+        max_hp: cursor.i32()?,
         level: cursor.i32()?,
     })
 }
@@ -435,10 +742,17 @@ mod tests {
                     id: "u".into(),
                     definition: "d".into(),
                     hp: 7,
+                    max_hp: 10,
                     level: 1,
                 }],
             }],
             cities: vec![],
+            buildings: vec![],
+            ruins: vec![],
+            leader_upgrade: None,
+            hotseat_turn: None,
+            reward: None,
+            dialog: None,
             battle_units: vec![],
             commands: vec![Command::EndTurn],
         }
@@ -448,10 +762,10 @@ mod tests {
     fn end_turn_fixture_matches_the_host() {
         let bytes = encode_request(&sample()).unwrap();
         let expected = [
-            b'G', b'L', b'A', b'G', 1, 0, 1, 1, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 0, 1, 0, b's',
-            1, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 1, 1, 0, 1, 0, b'u', 1, 0, b'd', 7, 0,
-            0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+            71, 76, 65, 71, 9, 0, 1, 1, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 1, 0, 1, 0, 115, 1, 0, 0, 0, 4,
+            0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 1, 1, 0, 1, 0, 117, 1, 0, 100, 7, 0, 0, 0, 10, 0, 0,
+            0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
         ];
         assert_eq!(bytes, expected);
         assert_eq!(decode_request(&bytes).unwrap(), sample());
@@ -474,15 +788,63 @@ mod tests {
             stacks: vec![],
             cities: vec![CityView {
                 id: "capital".into(),
+                name: "Capital".into(),
                 owner: 4,
                 x: 1,
                 y: 2,
+                entrance_x: 3,
+                entrance_y: 4,
                 own: true,
+                units: vec![UnitView {
+                    id: "u2".into(),
+                    definition: "guard".into(),
+                    hp: 30,
+                    max_hp: 60,
+                    level: 2,
+                }],
             }],
+            buildings: vec![BuildingView {
+                id: "temple".into(),
+                name: "Temple".into(),
+                cost: "100 gold".into(),
+                acquired: true,
+            }],
+            ruins: vec![RuinView {
+                id: "ruin1".into(),
+                name: "Ruins".into(),
+                x: 3,
+                y: 4,
+            }],
+            leader_upgrade: Some(LeaderUpgradeView {
+                stack: "a".into(),
+                leader: "Hero".into(),
+                level: 2,
+                pending: 1,
+                options: vec![LeaderUpgradeOptionView {
+                    upgrade: "banner".into(),
+                    name: "Banner".into(),
+                    description: "Raises leadership".into(),
+                    recommended: true,
+                    available: true,
+                    error: String::new(),
+                }],
+            }),
+            hotseat_turn: Some(HotseatTurnView {
+                player_id: 4,
+                lord_name: "Lord".into(),
+                race_name: "Undead Hordes".into(),
+            }),
+            reward: Some("Treasure\nGold 100".into()),
+            dialog: Some(DialogView {
+                speaker: "Squire".into(),
+                text: "Greetings".into(),
+            }),
             battle_units: vec![BattleUnitView {
                 id: 8,
                 side: Side::Defender,
                 own: true,
+                line: 1,
+                flank: 2,
                 hp: 20,
                 max_hp: 40,
                 level: 3,
@@ -510,6 +872,35 @@ mod tests {
                     y: 8,
                 },
                 Command::ExitStack { stack: "a".into() },
+                Command::HealUnit {
+                    unit: "u2".into(),
+                    group: UnitGroup::City("capital".into()),
+                },
+                Command::ResurrectUnit {
+                    unit: "u3".into(),
+                    group: UnitGroup::Stack("s".into()),
+                },
+                Command::Build {
+                    building: "temple".into(),
+                    title: "Temple".into(),
+                    cost: "100 gold".into(),
+                },
+                Command::AttackStack {
+                    stack: "a".into(),
+                    target: "e".into(),
+                },
+                Command::AttackRuin {
+                    stack: "a".into(),
+                    target: "ruin1".into(),
+                },
+                Command::LearnLeaderUpgrade {
+                    stack: "a".into(),
+                    upgrade: "banner".into(),
+                    title: "Banner".into(),
+                },
+                Command::PostponeLeaderUpgrade { stack: "a".into() },
+                Command::OpenLeaderUpgrade { stack: "a".into() },
+                Command::ContinueHotseatTurn,
                 Command::EndTurn,
                 Command::Confirm,
             ],

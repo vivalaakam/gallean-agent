@@ -3,11 +3,15 @@
 use crate::protocol::*;
 
 pub fn encode_response(command: u16) -> Vec<u8> {
-    format!(r#"{{"version":1,"command":{command}}}"#).into_bytes()
+    format!(r#"{{"version":{VERSION},"command":{command}}}"#).into_bytes()
 }
 
 pub fn encode_response_error(message: &str) -> Vec<u8> {
-    format!(r#"{{"version":1,"error":"{}"}}"#, message.replace('"', "'")).into_bytes()
+    format!(
+        r#"{{"version":{VERSION},"error":"{}"}}"#,
+        message.replace('"', "'")
+    )
+    .into_bytes()
 }
 
 pub fn decode_response(bytes: &[u8]) -> ProtocolResult<u16> {
@@ -60,7 +64,11 @@ pub fn decode_tool_result(bytes: &[u8]) -> ProtocolResult<ToolResult> {
             .and_then(|v| v.as_str().ok())
             .map(str::to_owned),
         epoch: identifier("epoch")?,
-        sequence: result.field("sequence").ok().and_then(|v| v.as_str().ok()).and_then(|v| v.parse().ok()),
+        sequence: result
+            .field("sequence")
+            .ok()
+            .and_then(|v| v.as_str().ok())
+            .and_then(|v| v.parse().ok()),
         session: identifier("session")?,
         decision: identifier("decision")?,
         nonce: result
@@ -105,15 +113,7 @@ fn decode_snapshot(value: &Json) -> ProtocolResult<ActRequest> {
     };
     let mut stacks = Vec::new();
     for stack in value.field("stacks")?.as_array()? {
-        let mut units = Vec::new();
-        for unit in stack.field("units")?.as_array()? {
-            units.push(UnitView {
-                id: unit.field("id")?.as_str()?.to_owned(),
-                definition: unit.field("definition")?.as_str()?.to_owned(),
-                hp: unit.field("hp")?.as_i32()?,
-                level: unit.field("level")?.as_i32()?,
-            });
-        }
+        let units = decode_units(stack.field("units")?)?;
         stacks.push(StackView {
             id: stack.field("id")?.as_str()?.to_owned(),
             owner: stack.field("owner")?.as_i32()?,
@@ -128,12 +128,57 @@ fn decode_snapshot(value: &Json) -> ProtocolResult<ActRequest> {
     for city in value.field("cities")?.as_array()? {
         cities.push(CityView {
             id: city.field("id")?.as_str()?.to_owned(),
+            name: city.field("name")?.as_str()?.to_owned(),
             owner: city.field("owner")?.as_i32()?,
             x: city.field("x")?.as_i32()?,
             y: city.field("y")?.as_i32()?,
+            entrance_x: city.field("entrance_x")?.as_i32()?,
+            entrance_y: city.field("entrance_y")?.as_i32()?,
             own: city.field("own")?.as_bool()?,
+            units: decode_units(city.field("units")?)?,
         });
     }
+    let mut buildings = Vec::new();
+    for building in value.field("buildings")?.as_array()? {
+        buildings.push(BuildingView {
+            id: building.field("id")?.as_str()?.to_owned(),
+            name: building.field("name")?.as_str()?.to_owned(),
+            cost: building.field("cost")?.as_str()?.to_owned(),
+            acquired: building.field("acquired")?.as_bool()?,
+        });
+    }
+    let mut ruins = Vec::new();
+    for ruin in value.field("ruins")?.as_array()? {
+        ruins.push(RuinView {
+            id: ruin.field("id")?.as_str()?.to_owned(),
+            name: ruin.field("name")?.as_str()?.to_owned(),
+            x: ruin.field("x")?.as_i32()?,
+            y: ruin.field("y")?.as_i32()?,
+        });
+    }
+    let leader_upgrade = match value.field("leader_upgrade")? {
+        Json::Null => None,
+        other => Some(decode_leader_upgrade(other)?),
+    };
+    let hotseat_turn = match value.field("hotseat_turn")? {
+        Json::Null => None,
+        other => Some(HotseatTurnView {
+            player_id: other.field("player_id")?.as_i32()?,
+            lord_name: other.field("lord_name")?.as_str()?.to_owned(),
+            race_name: other.field("race_name")?.as_str()?.to_owned(),
+        }),
+    };
+    let reward = match value.field("reward")? {
+        Json::Null => None,
+        other => Some(other.as_str()?.to_owned()),
+    };
+    let dialog = match value.field("dialog")? {
+        Json::Null => None,
+        other => Some(DialogView {
+            speaker: other.field("speaker")?.as_str()?.to_owned(),
+            text: other.field("text")?.as_str()?.to_owned(),
+        }),
+    };
     let mut battle_units = Vec::new();
     for unit in value.field("battle_units")?.as_array()? {
         let side = match unit.field("side")?.as_str()? {
@@ -145,6 +190,8 @@ fn decode_snapshot(value: &Json) -> ProtocolResult<ActRequest> {
             id: unit.field("id")?.as_i32()?,
             side,
             own: unit.field("own")?.as_bool()?,
+            line: unit.field("line")?.as_i32()?,
+            flank: unit.field("flank")?.as_i32()?,
             hp: unit.field("hp")?.as_i32()?,
             max_hp: unit.field("max_hp")?.as_i32()?,
             level: unit.field("level")?.as_i32()?,
@@ -177,9 +224,59 @@ fn decode_snapshot(value: &Json) -> ProtocolResult<ActRequest> {
         battle_unit,
         stacks,
         cities,
+        buildings,
+        ruins,
+        leader_upgrade,
+        hotseat_turn,
+        reward,
+        dialog,
         battle_units,
         commands,
     })
+}
+
+fn decode_leader_upgrade(value: &Json) -> ProtocolResult<LeaderUpgradeView> {
+    let mut options = Vec::new();
+    for option in value.field("options")?.as_array()? {
+        options.push(LeaderUpgradeOptionView {
+            upgrade: option.field("upgrade")?.as_str()?.to_owned(),
+            name: option.field("name")?.as_str()?.to_owned(),
+            description: option.field("description")?.as_str()?.to_owned(),
+            recommended: option.field("recommended")?.as_bool()?,
+            available: option.field("available")?.as_bool()?,
+            error: option.field("error")?.as_str()?.to_owned(),
+        });
+    }
+    Ok(LeaderUpgradeView {
+        stack: value.field("stack")?.as_str()?.to_owned(),
+        leader: value.field("leader")?.as_str()?.to_owned(),
+        level: value.field("level")?.as_i32()?,
+        pending: value.field("pending")?.as_i32()?,
+        options,
+    })
+}
+
+fn decode_units(value: &Json) -> ProtocolResult<Vec<UnitView>> {
+    let mut units = Vec::new();
+    for unit in value.as_array()? {
+        units.push(UnitView {
+            id: unit.field("id")?.as_str()?.to_owned(),
+            definition: unit.field("definition")?.as_str()?.to_owned(),
+            hp: unit.field("hp")?.as_i32()?,
+            max_hp: unit.field("max_hp")?.as_i32()?,
+            level: unit.field("level")?.as_i32()?,
+        });
+    }
+    Ok(units)
+}
+
+fn decode_group(command: &Json) -> ProtocolResult<UnitGroup> {
+    let id = command.field("group_id")?.as_str()?.to_owned();
+    match command.field("group")?.as_str()? {
+        "stack" => Ok(UnitGroup::Stack(id)),
+        "city" => Ok(UnitGroup::City(id)),
+        _ => Err(fail("unknown unit group")),
+    }
 }
 
 fn decode_command(command: &Json) -> ProtocolResult<Command> {
@@ -193,6 +290,39 @@ fn decode_command(command: &Json) -> ProtocolResult<Command> {
         "exit_stack" => Command::ExitStack {
             stack: command.field("stack")?.as_str()?.to_owned(),
         },
+        "heal_unit" => Command::HealUnit {
+            unit: command.field("unit")?.as_str()?.to_owned(),
+            group: decode_group(command)?,
+        },
+        "resurrect_unit" => Command::ResurrectUnit {
+            unit: command.field("unit")?.as_str()?.to_owned(),
+            group: decode_group(command)?,
+        },
+        "build" => Command::Build {
+            building: command.field("building")?.as_str()?.to_owned(),
+            title: command.field("title")?.as_str()?.to_owned(),
+            cost: command.field("cost")?.as_str()?.to_owned(),
+        },
+        "attack_stack" => Command::AttackStack {
+            stack: command.field("stack")?.as_str()?.to_owned(),
+            target: command.field("target")?.as_str()?.to_owned(),
+        },
+        "attack_ruin" => Command::AttackRuin {
+            stack: command.field("stack")?.as_str()?.to_owned(),
+            target: command.field("target")?.as_str()?.to_owned(),
+        },
+        "learn_leader_upgrade" => Command::LearnLeaderUpgrade {
+            stack: command.field("stack")?.as_str()?.to_owned(),
+            upgrade: command.field("upgrade")?.as_str()?.to_owned(),
+            title: command.field("title")?.as_str()?.to_owned(),
+        },
+        "postpone_leader_upgrade" => Command::PostponeLeaderUpgrade {
+            stack: command.field("stack")?.as_str()?.to_owned(),
+        },
+        "open_leader_upgrade" => Command::OpenLeaderUpgrade {
+            stack: command.field("stack")?.as_str()?.to_owned(),
+        },
+        "continue_hotseat_turn" => Command::ContinueHotseatTurn,
         "defend" => Command::Defend {
             unit: command.field("unit")?.as_i32()?,
         },
@@ -469,17 +599,91 @@ mod tests {
 
     #[test]
     fn parses_a_compact_world_request() {
-        let json = br#"{"version":1,"phase":"world","player_id":1,"turn":2,"gold":3,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[{"id":"s","owner":1,"x":4,"y":5,"movement":6,"own":true,"units":[{"id":"u","definition":"d","hp":7,"level":1}]}],"cities":[],"battle_units":[],"commands":[{"index":0,"name":"end_turn"}]}"#;
+        let json = br#"{"version":9,"phase":"world","player_id":1,"turn":2,"gold":3,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[{"id":"s","owner":1,"x":4,"y":5,"movement":6,"own":true,"units":[{"id":"u","definition":"d","hp":7,"max_hp":10,"level":1}]}],"cities":[{"id":"c","name":"City","owner":1,"x":2,"y":3,"entrance_x":5,"entrance_y":6,"own":true,"units":[{"id":"u2","definition":"g","hp":30,"max_hp":60,"level":2}]}],"buildings":[{"id":"temple","name":"Temple","cost":"100 gold","acquired":true}],"ruins":[{"id":"r","name":"Ruins","x":3,"y":4}],"leader_upgrade":{"stack":"s","leader":"Hero","level":2,"pending":1,"options":[{"upgrade":"banner","name":"Banner","description":"Raises leadership","recommended":true,"available":true,"error":""}]},"hotseat_turn":null,"reward":null,"dialog":null,"battle_units":[],"commands":[{"index":0,"name":"end_turn"},{"index":1,"name":"heal_unit","unit":"u2","group":"city","group_id":"c"},{"index":2,"name":"resurrect_unit","unit":"u3","group":"stack","group_id":"s"},{"index":3,"name":"build","building":"barracks","title":"Barracks","cost":"50 gold"},{"index":4,"name":"attack_stack","stack":"s","target":"e"},{"index":5,"name":"attack_ruin","stack":"s","target":"r"},{"index":6,"name":"learn_leader_upgrade","stack":"s","upgrade":"banner","title":"Banner"},{"index":7,"name":"postpone_leader_upgrade","stack":"s"},{"index":8,"name":"open_leader_upgrade","stack":"s"}]}"#;
         let request = decode_request(json).unwrap();
         assert_eq!(request.phase, Phase::World);
-        assert_eq!(request.commands, vec![Command::EndTurn]);
+        assert_eq!(
+            request.commands,
+            vec![
+                Command::EndTurn,
+                Command::HealUnit {
+                    unit: "u2".into(),
+                    group: UnitGroup::City("c".into()),
+                },
+                Command::ResurrectUnit {
+                    unit: "u3".into(),
+                    group: UnitGroup::Stack("s".into()),
+                },
+                Command::Build {
+                    building: "barracks".into(),
+                    title: "Barracks".into(),
+                    cost: "50 gold".into(),
+                },
+                Command::AttackStack {
+                    stack: "s".into(),
+                    target: "e".into(),
+                },
+                Command::AttackRuin {
+                    stack: "s".into(),
+                    target: "r".into(),
+                },
+                Command::LearnLeaderUpgrade {
+                    stack: "s".into(),
+                    upgrade: "banner".into(),
+                    title: "Banner".into(),
+                },
+                Command::PostponeLeaderUpgrade { stack: "s".into() },
+                Command::OpenLeaderUpgrade { stack: "s".into() },
+            ]
+        );
         assert_eq!(request.stacks[0].units[0].definition, "d");
+        assert_eq!(request.stacks[0].units[0].max_hp, 10);
+        assert_eq!(request.cities[0].name, "City");
+        assert_eq!(request.cities[0].x, 2);
+        assert_eq!(request.cities[0].y, 3);
+        assert_eq!(request.cities[0].entrance_x, 5);
+        assert_eq!(request.cities[0].entrance_y, 6);
+        assert_eq!(request.cities[0].units[0].hp, 30);
+        assert_eq!(request.buildings[0].name, "Temple");
+        assert!(request.buildings[0].acquired);
+        assert_eq!(request.ruins[0].name, "Ruins");
+        assert_eq!(request.ruins[0].x, 3);
+        let upgrade = request.leader_upgrade.unwrap();
+        assert_eq!(upgrade.leader, "Hero");
+        assert_eq!(upgrade.pending, 1);
+        assert!(upgrade.options[0].recommended);
+        assert!(upgrade.options[0].available);
+        assert!(request.hotseat_turn.is_none());
+        assert!(request.reward.is_none());
         assert_eq!(decode_response(&encode_response(0)).unwrap(), 0);
     }
 
     #[test]
+    fn parses_a_reward_confirmation() {
+        let json = br#"{"version":9,"phase":"world","player_id":1,"turn":2,"gold":3,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"leader_upgrade":null,"hotseat_turn":null,"reward":"You are victorious!\nYou found treasure.\nGold 200","dialog":null,"battle_units":[],"commands":[{"index":0,"name":"confirm"}]}"#;
+        let request = decode_request(json).unwrap();
+        assert_eq!(request.commands, vec![Command::Confirm]);
+        assert_eq!(
+            request.reward.as_deref(),
+            Some("You are victorious!\nYou found treasure.\nGold 200")
+        );
+    }
+
+    #[test]
+    fn parses_a_hotseat_turn_request() {
+        let json = br#"{"version":9,"phase":"world","player_id":1,"turn":2,"gold":0,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"leader_upgrade":null,"hotseat_turn":{"player_id":2,"lord_name":"Player2","race_name":"Undead Hordes"},"reward":null,"dialog":null,"battle_units":[],"commands":[{"index":0,"name":"continue_hotseat_turn"}]}"#;
+        let request = decode_request(json).unwrap();
+        assert_eq!(request.commands, vec![Command::ContinueHotseatTurn]);
+        let hotseat = request.hotseat_turn.unwrap();
+        assert_eq!(hotseat.player_id, 2);
+        assert_eq!(hotseat.lord_name, "Player2");
+        assert_eq!(hotseat.race_name, "Undead Hordes");
+        assert!(request.leader_upgrade.is_none());
+    }
+
+    #[test]
     fn parses_a_tool_decision_with_a_unicode_report() {
-        let response = br#"{"jsonrpc":"2.0","id":1,"result":{"status":"ready","decision":"0123456789abcdef0123456789abcdef","snapshot":{"version":1,"phase":"world","player_id":1,"turn":2,"gold":3,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"battle_units":[],"commands":[{"index":0,"name":"end_turn"}]},"report":"\uD83D\uDDE1"}}"#;
+        let response = br#"{"jsonrpc":"2.0","id":1,"result":{"status":"ready","decision":"0123456789abcdef0123456789abcdef","snapshot":{"version":9,"phase":"world","player_id":1,"turn":2,"gold":3,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"leader_upgrade":null,"hotseat_turn":null,"reward":null,"dialog":null,"battle_units":[],"commands":[{"index":0,"name":"end_turn"}]},"report":"\uD83D\uDDE1"}}"#;
         let result = decode_tool_result(response).unwrap();
         assert_eq!(
             result.decision.as_deref(),
@@ -490,12 +694,27 @@ mod tests {
     }
 
     #[test]
+    fn parses_a_dialog_confirmation() {
+        let json = br#"{"version":9,"phase":"world","player_id":1,"turn":2,"gold":3,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"leader_upgrade":null,"hotseat_turn":null,"reward":null,"dialog":{"speaker":"Squire","text":"Greetings, milord."},"battle_units":[],"commands":[{"index":0,"name":"confirm"}]}"#;
+        let request = decode_request(json).unwrap();
+        assert_eq!(request.commands, vec![Command::Confirm]);
+        let dialog = request.dialog.unwrap();
+        assert_eq!(dialog.speaker, "Squire");
+        assert_eq!(dialog.text, "Greetings, milord.");
+    }
+
+    #[test]
     fn parses_a_battle_result_confirmation() {
-        let json = br#"{"version":1,"phase":"battle","player_id":1,"turn":3,"gold":0,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"battle_units":[{"id":1,"side":"attacker","own":true,"hp":40,"max_hp":60,"level":1,"definition":"fighter","attack":"Damage: One adjacent cell 1 (Melee)"},{"id":2,"side":"defender","own":false,"hp":0,"max_hp":30,"level":1,"definition":"raider","attack":"Damage: All units 6 (All)"}],"commands":[{"index":0,"name":"confirm"}]}"#;
+        let json = br#"{"version":9,"phase":"battle","player_id":1,"turn":3,"gold":0,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"leader_upgrade":null,"hotseat_turn":null,"reward":null,"dialog":null,"battle_units":[{"id":1,"side":"attacker","own":true,"line":0,"flank":0,"hp":40,"max_hp":60,"level":1,"definition":"fighter","attack":"Damage: One adjacent cell 1 (Melee)"},{"id":2,"side":"defender","own":false,"line":1,"flank":1,"hp":0,"max_hp":30,"level":1,"definition":"raider","attack":"Damage: All units 6 (All)"}],"commands":[{"index":0,"name":"confirm"}]}"#;
         let request = decode_request(json).unwrap();
         assert_eq!(request.commands, vec![Command::Confirm]);
         assert_eq!(request.battle_units[0].hp, 40);
+        assert_eq!(request.battle_units[0].line, 0);
+        assert_eq!(request.battle_units[0].flank, 0);
         assert_eq!(request.battle_units[1].max_hp, 30);
+        assert_eq!(request.battle_units[1].line, 1);
+        assert_eq!(request.battle_units[1].flank, 1);
         assert_eq!(request.battle_unit, None);
+        assert!(request.reward.is_none());
     }
 }

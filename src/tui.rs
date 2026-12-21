@@ -7,7 +7,9 @@ use std::thread;
 use std::time::Duration;
 
 use crate::client;
-use gallean_agent::protocol::{ActRequest, BattleUnitView, Phase, StackView};
+use gallean_agent::protocol::{
+    ActRequest, BattleUnitView, CityView, Phase, RuinView, StackView, UnitView,
+};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Modifier, Style};
@@ -282,11 +284,88 @@ fn situation_text(request: Option<&ActRequest>) -> String {
         return "Waiting for a playable world or battle turn.".to_owned();
     };
     let mut lines = vec![resources(request)];
+    if let Some(reward) = &request.reward {
+        lines.push("reward:".to_owned());
+        for line in reward.lines() {
+            lines.push(format!("  {line}"));
+        }
+    }
+    if let Some(dialog) = &request.dialog {
+        lines.push("dialog:".to_owned());
+        let mut text_lines = dialog.text.lines();
+        if let Some(first) = text_lines.next() {
+            if dialog.speaker.is_empty() {
+                lines.push(format!("  {first}"));
+            } else {
+                lines.push(format!("  {}: {first}", dialog.speaker));
+            }
+        }
+        for line in text_lines {
+            lines.push(format!("    {line}"));
+        }
+    }
+    if let Some(hotseat) = &request.hotseat_turn {
+        lines.push(format!(
+            "hotseat turn: player {} {} ({})",
+            hotseat.player_id, hotseat.lord_name, hotseat.race_name
+        ));
+    }
+    if let Some(upgrade) = &request.leader_upgrade {
+        lines.push(format!(
+            "leader upgrade: {} {} level {} pending {}",
+            upgrade.stack, upgrade.leader, upgrade.level, upgrade.pending
+        ));
+        for option in &upgrade.options {
+            let recommended = if option.recommended {
+                " recommended"
+            } else {
+                ""
+            };
+            let availability = if option.available {
+                " available".to_owned()
+            } else {
+                format!(" unavailable: {}", option.error)
+            };
+            lines.push(format!(
+                "  {} ({}){recommended}{availability}",
+                option.name, option.upgrade
+            ));
+            if !option.description.is_empty() {
+                lines.push(format!("    {}", option.description));
+            }
+        }
+    }
     match request.phase {
-        Phase::World => lines.extend(request.stacks.iter().map(stack_line)),
+        Phase::World => {
+            if let Some(buildings) = buildings_line(request) {
+                lines.push(buildings);
+            }
+            let mut cities: Vec<&CityView> = request.cities.iter().collect();
+            cities.sort_by_key(|city| !city.own);
+            for city in cities {
+                lines.push(city_line(city));
+                if city.own {
+                    lines.extend(city.units.iter().map(unit_line));
+                }
+            }
+            for ruin in &request.ruins {
+                lines.push(ruin_line(ruin));
+            }
+            for stack in &request.stacks {
+                lines.push(stack_line(stack));
+                lines.extend(stack.units.iter().map(unit_line));
+            }
+        }
         Phase::Battle => {
             if let Some(unit) = request.battle_unit {
-                lines.push(format!("current unit {unit}"));
+                if let Some(view) = request.battle_units.iter().find(|view| view.id == unit) {
+                    lines.push(format!(
+                        "current unit {unit} at {}",
+                        battle_position(view.line, view.flank)
+                    ));
+                } else {
+                    lines.push(format!("current unit {unit}"));
+                }
             }
             lines.extend(
                 request
@@ -308,6 +387,50 @@ fn situation_text(request: Option<&ActRequest>) -> String {
         lines.push("nothing visible".to_owned());
     }
     lines.join("\n")
+}
+
+fn buildings_line(request: &ActRequest) -> Option<String> {
+    let acquired: Vec<&str> = request
+        .buildings
+        .iter()
+        .filter(|building| building.acquired)
+        .map(|building| building.name.as_str())
+        .collect();
+    (!acquired.is_empty()).then(|| format!("buildings: {}", acquired.join(", ")))
+}
+
+fn city_line(city: &CityView) -> String {
+    let side = if city.own { "you" } else { "enemy" };
+    if city.name.is_empty() {
+        format!(
+            "city {} @ {},{} entrance {},{} {side}",
+            city.id, city.x, city.y, city.entrance_x, city.entrance_y
+        )
+    } else {
+        format!(
+            "city {} {} @ {},{} entrance {},{} {side}",
+            city.id, city.name, city.x, city.y, city.entrance_x, city.entrance_y
+        )
+    }
+}
+
+fn ruin_line(ruin: &RuinView) -> String {
+    if ruin.name.is_empty() {
+        format!("ruin {} @ {},{} unexplored", ruin.id, ruin.x, ruin.y)
+    } else {
+        format!(
+            "ruin {} {} @ {},{} unexplored",
+            ruin.id, ruin.name, ruin.x, ruin.y
+        )
+    }
+}
+
+fn unit_line(unit: &UnitView) -> String {
+    let dead = if unit.hp <= 0 { " dead" } else { "" };
+    format!(
+        "  unit {} {} hp {}/{} lvl {}{dead}",
+        unit.id, unit.definition, unit.hp, unit.max_hp, unit.level
+    )
 }
 
 fn resources(request: &ActRequest) -> String {
@@ -333,9 +456,32 @@ fn stack_line(stack: &StackView) -> String {
 fn battle_line(unit: &BattleUnitView) -> String {
     let side = if unit.own { "you" } else { "enemy" };
     format!(
-        "{side} #{} {} hp {}/{}  {}",
-        unit.id, unit.side, unit.hp, unit.max_hp, unit.attack
+        "{side} #{} {} {} hp {}/{}  {}",
+        unit.id,
+        unit.side,
+        battle_position(unit.line, unit.flank),
+        unit.hp,
+        unit.max_hp,
+        unit.attack
     )
+}
+
+fn battle_position(line: i32, flank: i32) -> String {
+    let row = match line {
+        0 => Some("front"),
+        1 => Some("back"),
+        _ => None,
+    };
+    let column = match flank {
+        0 => Some("bottom"),
+        1 => Some("center"),
+        2 => Some("top"),
+        _ => None,
+    };
+    match (row, column) {
+        (Some(row), Some(column)) => format!("{row} {column}"),
+        _ => format!("{line},{flank}"),
+    }
 }
 
 struct LogLayer {
@@ -408,6 +554,12 @@ mod tests {
                 units: vec![],
             }],
             cities: vec![],
+            buildings: vec![],
+            ruins: vec![],
+            leader_upgrade: None,
+            hotseat_turn: None,
+            reward: None,
+            dialog: None,
             battle_units: vec![],
             commands,
         }
@@ -455,6 +607,231 @@ mod tests {
     }
 
     #[test]
+    fn situation_lists_our_cities_garrisons_and_buildings() {
+        let (turn, _reply) = turn(vec![
+            Command::HealUnit {
+                unit: "u1".into(),
+                group: gallean_agent::protocol::UnitGroup::City("cap".into()),
+            },
+            Command::Build {
+                building: "temple".into(),
+                title: "Temple".into(),
+                cost: "100 gold".into(),
+            },
+        ]);
+        let mut request = turn.request;
+        request.cities = vec![
+            CityView {
+                id: "cap".into(),
+                name: "Capital".into(),
+                owner: 1,
+                x: 4,
+                y: 4,
+                entrance_x: 5,
+                entrance_y: 5,
+                own: true,
+                units: vec![
+                    UnitView {
+                        id: "u1".into(),
+                        definition: "soldier".into(),
+                        hp: 30,
+                        max_hp: 100,
+                        level: 2,
+                    },
+                    UnitView {
+                        id: "u2".into(),
+                        definition: "guard".into(),
+                        hp: 0,
+                        max_hp: 100,
+                        level: 1,
+                    },
+                ],
+            },
+            CityView {
+                id: "far".into(),
+                name: "Far Keep".into(),
+                owner: 2,
+                x: 8,
+                y: 9,
+                entrance_x: 11,
+                entrance_y: 12,
+                own: false,
+                units: vec![UnitView {
+                    id: "hidden".into(),
+                    definition: "raider".into(),
+                    hp: 10,
+                    max_hp: 30,
+                    level: 1,
+                }],
+            },
+        ];
+        request.buildings = vec![BuildingView {
+            id: "temple".into(),
+            name: "Temple".into(),
+            cost: "100 gold".into(),
+            acquired: true,
+        }];
+        request.ruins = vec![RuinView {
+            id: "r1".into(),
+            name: "Ruins".into(),
+            x: 6,
+            y: 6,
+        }];
+        request.stacks.push(StackView {
+            id: "e".into(),
+            owner: 2,
+            x: 7,
+            y: 8,
+            movement: 0,
+            own: false,
+            units: vec![UnitView {
+                id: "eo".into(),
+                definition: "raider".into(),
+                hp: 12,
+                max_hp: 30,
+                level: 1,
+            }],
+        });
+        let text = situation_text(Some(&request));
+        assert!(text.contains("buildings: Temple"), "{text}");
+        assert!(
+            text.contains("city cap Capital @ 4,4 entrance 5,5 you"),
+            "{text}"
+        );
+        assert!(text.contains("  unit u1 soldier hp 30/100 lvl 2"), "{text}");
+        assert!(
+            text.contains("  unit u2 guard hp 0/100 lvl 1 dead"),
+            "{text}"
+        );
+        assert!(
+            text.contains("city far Far Keep @ 8,9 entrance 11,12 enemy"),
+            "{text}"
+        );
+        assert!(!text.contains("hidden"), "{text}");
+        assert!(text.contains("enemy e @ 7,8 move 0"), "{text}");
+        assert!(text.contains("  unit eo raider hp 12/30 lvl 1"), "{text}");
+        assert!(text.contains("ruin r1 Ruins @ 6,6 unexplored"), "{text}");
+        assert_eq!(
+            Command::AttackRuin {
+                stack: "s".into(),
+                target: "r1".into(),
+            }
+            .to_string(),
+            "attack s -> ruin r1"
+        );
+        assert_eq!(
+            Command::AttackStack {
+                stack: "s".into(),
+                target: "e".into(),
+            }
+            .to_string(),
+            "attack s -> e"
+        );
+        assert_eq!(
+            Command::HealUnit {
+                unit: "u1".into(),
+                group: gallean_agent::protocol::UnitGroup::City("cap".into()),
+            }
+            .to_string(),
+            "heal u1 in city cap"
+        );
+        assert_eq!(
+            Command::Build {
+                building: "temple".into(),
+                title: "Temple".into(),
+                cost: "100 gold".into(),
+            }
+            .to_string(),
+            "build Temple for 100 gold (temple)"
+        );
+    }
+
+    #[test]
+    fn situation_lists_leader_upgrade_and_hotseat_turn() {
+        let (turn, _reply) = turn(vec![
+            Command::ContinueHotseatTurn,
+            Command::LearnLeaderUpgrade {
+                stack: "s".into(),
+                upgrade: "banner".into(),
+                title: "Banner".into(),
+            },
+        ]);
+        let mut request = turn.request;
+        request.hotseat_turn = Some(HotseatTurnView {
+            player_id: 2,
+            lord_name: "Lord".into(),
+            race_name: "Undead Hordes".into(),
+        });
+        request.leader_upgrade = Some(LeaderUpgradeView {
+            stack: "s".into(),
+            leader: "Hero".into(),
+            level: 2,
+            pending: 1,
+            options: vec![LeaderUpgradeOptionView {
+                upgrade: "banner".into(),
+                name: "Banner".into(),
+                description: "Raises leadership".into(),
+                recommended: true,
+                available: true,
+                error: String::new(),
+            }],
+        });
+        let text = situation_text(Some(&request));
+        assert!(
+            text.contains("hotseat turn: player 2 Lord (Undead Hordes)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("leader upgrade: s Hero level 2 pending 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  Banner (banner) recommended available"),
+            "{text}"
+        );
+        assert!(text.contains("    Raises leadership"), "{text}");
+        assert_eq!(
+            Command::ContinueHotseatTurn.to_string(),
+            "continue hotseat turn"
+        );
+        assert_eq!(
+            Command::LearnLeaderUpgrade {
+                stack: "s".into(),
+                upgrade: "banner".into(),
+                title: "Banner".into(),
+            }
+            .to_string(),
+            "learn Banner (banner)"
+        );
+    }
+
+    #[test]
+    fn situation_lists_the_reward() {
+        let (turn, _reply) = turn(vec![Command::Confirm]);
+        let mut request = turn.request;
+        request.reward = Some("You are victorious!\nYou found treasure.\nGold 40".into());
+        let text = situation_text(Some(&request));
+        assert!(text.contains("reward:"), "{text}");
+        assert!(text.contains("  You are victorious!"), "{text}");
+        assert!(text.contains("  Gold 40"), "{text}");
+    }
+
+    #[test]
+    fn situation_lists_the_dialog() {
+        let (turn, _reply) = turn(vec![Command::Confirm]);
+        let mut request = turn.request;
+        request.dialog = Some(DialogView {
+            speaker: "Squire".into(),
+            text: "Greetings, milord.\nThe barrows stir.".into(),
+        });
+        let text = situation_text(Some(&request));
+        assert!(text.contains("dialog:"), "{text}");
+        assert!(text.contains("  Squire: Greetings, milord."), "{text}");
+        assert!(text.contains("    The barrows stir."), "{text}");
+        assert_eq!(gallean_agent::policy::choose(&request).unwrap(), 0);
+    }
+
+    #[test]
     fn situation_lists_both_sides_with_health_and_reach() {
         let request = ActRequest {
             version: VERSION,
@@ -470,11 +847,19 @@ mod tests {
             battle_unit: Some(1),
             stacks: vec![],
             cities: vec![],
+            buildings: vec![],
+            ruins: vec![],
+            leader_upgrade: None,
+            hotseat_turn: None,
+            reward: None,
+            dialog: None,
             battle_units: vec![
                 BattleUnitView {
                     id: 2,
                     side: Side::Defender,
                     own: false,
+                    line: 1,
+                    flank: 1,
                     hp: 10,
                     max_hp: 30,
                     level: 1,
@@ -485,6 +870,8 @@ mod tests {
                     id: 1,
                     side: Side::Attacker,
                     own: true,
+                    line: 0,
+                    flank: 0,
                     hp: 40,
                     max_hp: 60,
                     level: 1,
@@ -495,8 +882,10 @@ mod tests {
             commands: vec![Command::Defend { unit: 1 }],
         };
         let text = situation_text(Some(&request));
-        let ours = text.find("you #1 attacker hp 40/60  Damage: One adjacent cell 1 (Melee)");
-        let enemy = text.find("enemy #2 defender hp 10/30  Damage: All units 6 (All)");
+        assert!(text.contains("current unit 1 at front bottom"), "{text}");
+        let ours =
+            text.find("you #1 attacker front bottom hp 40/60  Damage: One adjacent cell 1 (Melee)");
+        let enemy = text.find("enemy #2 defender back center hp 10/30  Damage: All units 6 (All)");
         assert!(ours.is_some() && enemy.is_some() && ours < enemy, "{text}");
     }
 }
