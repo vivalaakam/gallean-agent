@@ -1,5 +1,7 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::VecDeque;
-use std::io;
+use std::hash::{Hash, Hasher};
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -7,11 +9,14 @@ use std::thread;
 use std::time::Duration;
 
 use crate::client;
+use crate::sixel;
 use gallean_agent::protocol::{
-    ActRequest, BattleUnitView, CityView, Phase, RuinView, StackView, UnitView,
+    ActRequest, BattleUnitView, CityView, MapObjectView, Phase, RuinView, StackView, UnitView,
 };
+use ratatui::crossterm::cursor::MoveTo;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
@@ -85,6 +90,7 @@ impl App {
 pub fn run(
     identity: client::AgentIdentity,
     autoplay: bool,
+    show_map: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let lines = Arc::new(Mutex::new(VecDeque::<String>::new()));
     tracing_subscriber::registry()
@@ -137,6 +143,8 @@ pub fn run(
     });
     tracing::info!(%address, "connecting to the game");
     let mut app = App::new();
+    let mut show_map = show_map;
+    let mut last_map_key: Option<u64> = None;
     let result = ratatui::run(|terminal| -> io::Result<()> {
         loop {
             while let Ok(turn) = rx.try_recv() {
@@ -159,7 +167,23 @@ pub fn run(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            terminal.draw(|frame| draw(frame, &app, &address, &log, autoplay, &notice))?;
+            let mut map_area: Option<Rect> = None;
+            terminal.draw(|frame| {
+                map_area = draw(frame, &app, &address, &log, autoplay, &notice, show_map);
+            })?;
+            let current_request = app.current.as_ref().map(|turn| &turn.request);
+            let map_key = map_area
+                .and_then(|rect| map_render_key(current_request, rect).filter(|_| show_map));
+            if let (Some(rect), Some(key)) = (map_area, map_key) {
+                if last_map_key != Some(key) {
+                    if let Some(request) = current_request {
+                        emit_sixel(terminal.backend_mut(), rect, request)?;
+                        last_map_key = Some(key);
+                    }
+                }
+            } else if last_map_key.take().is_some() {
+                let _ = terminal.clear();
+            }
             drop(log);
 
             if !event::poll(Duration::from_millis(100))? {
@@ -180,6 +204,11 @@ pub fn run(
                 KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
                 KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
                 KeyCode::Enter => app.confirm(),
+                KeyCode::Char('m') => {
+                    show_map = !show_map;
+                    last_map_key = None;
+                    let _ = terminal.clear();
+                }
                 _ => {}
             }
         }
@@ -199,14 +228,32 @@ fn draw(
     log: &VecDeque<String>,
     autoplay: bool,
     notice: &str,
-) {
-    let [header, situation, commands, messages] = Layout::vertical([
+    show_map: bool,
+) -> Option<Rect> {
+    let [header, body, commands, messages] = Layout::vertical([
         Constraint::Length(if notice.is_empty() { 1 } else { 3 }),
         Constraint::Fill(1),
         Constraint::Min(5),
         Constraint::Length(6),
     ])
     .areas(frame.area());
+
+    let (situation, map_pane) = if show_map && body.width >= 40 {
+        let [left, right] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Percentage(45)]).areas(body);
+        (left, Some(right))
+    } else {
+        (body, None)
+    };
+    let map_area = map_pane.map(|area| {
+        frame.render_widget(Block::bordered().title("Map (m)"), area);
+        Rect::new(
+            area.x.saturating_add(1),
+            area.y.saturating_add(1),
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(2),
+        )
+    });
 
     let title = match app.current.as_ref() {
         Some(turn) => format!(
@@ -272,11 +319,74 @@ fn draw(
             .block(
                 Block::bordered()
                     .title("Messages")
-                    .title_bottom("j/k move   enter choose   q quit"),
+                    .title_bottom("j/k move   enter choose   m map   q quit"),
             )
             .wrap(Wrap { trim: false }),
         messages,
     );
+    map_area
+}
+
+fn map_render_key(request: Option<&ActRequest>, rect: Rect) -> Option<u64> {
+    let request = request?;
+    if request.phase != Phase::World || rect.width < 2 || rect.height < 2 {
+        return None;
+    }
+    let map = request.map.as_ref()?;
+    if map.width <= 0 || map.height <= 0 {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    rect.x.hash(&mut hasher);
+    rect.y.hash(&mut hasher);
+    rect.width.hash(&mut hasher);
+    rect.height.hash(&mut hasher);
+    map.width.hash(&mut hasher);
+    map.height.hash(&mut hasher);
+    map.rows.hash(&mut hasher);
+    for object in &request.objects {
+        object.hash_for_map(&mut hasher);
+    }
+    for stack in &request.stacks {
+        stack.x.hash(&mut hasher);
+        stack.y.hash(&mut hasher);
+        stack.own.hash(&mut hasher);
+    }
+    Some(hasher.finish())
+}
+
+trait MapHash {
+    fn hash_for_map<H: Hasher>(&self, state: &mut H);
+}
+
+impl MapHash for MapObjectView {
+    fn hash_for_map<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+        self.kind.hash(state);
+        self.name.hash(state);
+        self.own.hash(state);
+        self.x.hash(state);
+        self.y.hash(state);
+        self.entrance_x.hash(state);
+        self.entrance_y.hash(state);
+    }
+}
+
+fn emit_sixel<W: Write>(backend: &mut W, rect: Rect, request: &ActRequest) -> io::Result<()> {
+    let Some(image) = sixel::map_image(request) else {
+        return Ok(());
+    };
+    let available_width = usize::from(rect.width.saturating_sub(1).max(1)) * 8;
+    let available_height = usize::from(rect.height.saturating_sub(1).max(1)) * 16;
+    let cell_px = (available_width / image.width.max(1))
+        .min(available_height / image.height.max(1))
+        .clamp(1, 16);
+    let bytes = sixel::encode(&image, cell_px);
+    execute!(backend, MoveTo(rect.x, rect.y))?;
+    backend.write_all(&bytes)?;
+    backend.flush()?;
+    execute!(backend, MoveTo(0, 0))?;
+    backend.flush()
 }
 
 fn situation_text(request: Option<&ActRequest>) -> String {
@@ -350,6 +460,31 @@ fn situation_text(request: Option<&ActRequest>) -> String {
             }
             for ruin in &request.ruins {
                 lines.push(ruin_line(ruin));
+            }
+            for object in &request.objects {
+                match object.kind.as_str() {
+                    "merchant" | "mage" | "mercenary" | "trainer" | "market" => {
+                        if object.name.is_empty() {
+                            lines.push(format!(
+                                "site {} {} @ {},{}",
+                                object.kind, object.id, object.entrance_x, object.entrance_y
+                            ));
+                        } else {
+                            lines.push(format!(
+                                "site {} {} {} @ {},{}",
+                                object.kind,
+                                object.id,
+                                object.name,
+                                object.entrance_x,
+                                object.entrance_y
+                            ));
+                        }
+                    }
+                    "bag" => {
+                        lines.push(format!("bag {} @ {},{}", object.id, object.x, object.y));
+                    }
+                    _ => {}
+                }
             }
             for stack in &request.stacks {
                 lines.push(stack_line(stack));
@@ -556,6 +691,8 @@ mod tests {
             cities: vec![],
             buildings: vec![],
             ruins: vec![],
+            map: None,
+            objects: vec![],
             leader_upgrade: None,
             hotseat_turn: None,
             reward: None,
@@ -817,6 +954,37 @@ mod tests {
     }
 
     #[test]
+    fn situation_lists_sites_and_bags() {
+        let (turn, _reply) = turn(vec![Command::EndTurn]);
+        let mut request = turn.request;
+        request.objects = vec![
+            MapObjectView {
+                id: "m".into(),
+                kind: "merchant".into(),
+                name: "Merchant".into(),
+                own: false,
+                x: 1,
+                y: 1,
+                entrance_x: 2,
+                entrance_y: 2,
+            },
+            MapObjectView {
+                id: "b1".into(),
+                kind: "bag".into(),
+                name: "Bag".into(),
+                own: false,
+                x: 3,
+                y: 4,
+                entrance_x: 3,
+                entrance_y: 4,
+            },
+        ];
+        let text = situation_text(Some(&request));
+        assert!(text.contains("site merchant m Merchant @ 2,2"), "{text}");
+        assert!(text.contains("bag b1 @ 3,4"), "{text}");
+    }
+
+    #[test]
     fn situation_lists_the_dialog() {
         let (turn, _reply) = turn(vec![Command::Confirm]);
         let mut request = turn.request;
@@ -849,6 +1017,8 @@ mod tests {
             cities: vec![],
             buildings: vec![],
             ruins: vec![],
+            map: None,
+            objects: vec![],
             leader_upgrade: None,
             hotseat_turn: None,
             reward: None,

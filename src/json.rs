@@ -156,6 +156,35 @@ fn decode_snapshot(value: &Json) -> ProtocolResult<ActRequest> {
             y: ruin.field("y")?.as_i32()?,
         });
     }
+    let mut objects = Vec::new();
+    for object in value.field("objects")?.as_array()? {
+        objects.push(MapObjectView {
+            id: object.field("id")?.as_str()?.to_owned(),
+            kind: object.field("kind")?.as_str()?.to_owned(),
+            name: object.field("name")?.as_str()?.to_owned(),
+            own: object.field("own")?.as_bool()?,
+            x: object.field("x")?.as_i32()?,
+            y: object.field("y")?.as_i32()?,
+            entrance_x: object.field("entrance_x")?.as_i32()?,
+            entrance_y: object.field("entrance_y")?.as_i32()?,
+        });
+    }
+    let map = match value.field("map")? {
+        Json::Null => None,
+        other => {
+            let width = other.field("width")?.as_i32()?;
+            let height = other.field("height")?.as_i32()?;
+            let mut rows = Vec::new();
+            for row in other.field("rows")?.as_array()? {
+                rows.push(row.as_str()?.to_owned());
+            }
+            Some(MapView {
+                width,
+                height,
+                rows,
+            })
+        }
+    };
     let leader_upgrade = match value.field("leader_upgrade")? {
         Json::Null => None,
         other => Some(decode_leader_upgrade(other)?),
@@ -226,6 +255,8 @@ fn decode_snapshot(value: &Json) -> ProtocolResult<ActRequest> {
         cities,
         buildings,
         ruins,
+        map,
+        objects,
         leader_upgrade,
         hotseat_turn,
         reward,
@@ -323,6 +354,19 @@ fn decode_command(command: &Json) -> ProtocolResult<Command> {
             stack: command.field("stack")?.as_str()?.to_owned(),
         },
         "continue_hotseat_turn" => Command::ContinueHotseatTurn,
+        "pick_up_bag" => Command::PickUpBag {
+            stack: command.field("stack")?.as_str()?.to_owned(),
+            bag: command.field("bag")?.as_str()?.to_owned(),
+            x: command.field("x")?.as_i32()?,
+            y: command.field("y")?.as_i32()?,
+        },
+        "visit_site" => Command::VisitSite {
+            stack: command.field("stack")?.as_str()?.to_owned(),
+            site: command.field("site")?.as_str()?.to_owned(),
+            title: command.field("title")?.as_str()?.to_owned(),
+            x: command.field("x")?.as_i32()?,
+            y: command.field("y")?.as_i32()?,
+        },
         "defend" => Command::Defend {
             unit: command.field("unit")?.as_i32()?,
         },
@@ -599,7 +643,7 @@ mod tests {
 
     #[test]
     fn parses_a_compact_world_request() {
-        let json = br#"{"version":9,"phase":"world","player_id":1,"turn":2,"gold":3,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[{"id":"s","owner":1,"x":4,"y":5,"movement":6,"own":true,"units":[{"id":"u","definition":"d","hp":7,"max_hp":10,"level":1}]}],"cities":[{"id":"c","name":"City","owner":1,"x":2,"y":3,"entrance_x":5,"entrance_y":6,"own":true,"units":[{"id":"u2","definition":"g","hp":30,"max_hp":60,"level":2}]}],"buildings":[{"id":"temple","name":"Temple","cost":"100 gold","acquired":true}],"ruins":[{"id":"r","name":"Ruins","x":3,"y":4}],"leader_upgrade":{"stack":"s","leader":"Hero","level":2,"pending":1,"options":[{"upgrade":"banner","name":"Banner","description":"Raises leadership","recommended":true,"available":true,"error":""}]},"hotseat_turn":null,"reward":null,"dialog":null,"battle_units":[],"commands":[{"index":0,"name":"end_turn"},{"index":1,"name":"heal_unit","unit":"u2","group":"city","group_id":"c"},{"index":2,"name":"resurrect_unit","unit":"u3","group":"stack","group_id":"s"},{"index":3,"name":"build","building":"barracks","title":"Barracks","cost":"50 gold"},{"index":4,"name":"attack_stack","stack":"s","target":"e"},{"index":5,"name":"attack_ruin","stack":"s","target":"r"},{"index":6,"name":"learn_leader_upgrade","stack":"s","upgrade":"banner","title":"Banner"},{"index":7,"name":"postpone_leader_upgrade","stack":"s"},{"index":8,"name":"open_leader_upgrade","stack":"s"}]}"#;
+        let json = br#"{"version":10,"phase":"world","player_id":1,"turn":2,"gold":3,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[{"id":"s","owner":1,"x":4,"y":5,"movement":6,"own":true,"units":[{"id":"u","definition":"d","hp":7,"max_hp":10,"level":1}]}],"cities":[{"id":"c","name":"City","owner":1,"x":2,"y":3,"entrance_x":5,"entrance_y":6,"own":true,"units":[{"id":"u2","definition":"g","hp":30,"max_hp":60,"level":2}]}],"buildings":[{"id":"temple","name":"Temple","cost":"100 gold","acquired":true}],"ruins":[{"id":"r","name":"Ruins","x":3,"y":4}],"map":null,"objects":[],"leader_upgrade":{"stack":"s","leader":"Hero","level":2,"pending":1,"options":[{"upgrade":"banner","name":"Banner","description":"Raises leadership","recommended":true,"available":true,"error":""}]},"hotseat_turn":null,"reward":null,"dialog":null,"battle_units":[],"commands":[{"index":0,"name":"end_turn"},{"index":1,"name":"heal_unit","unit":"u2","group":"city","group_id":"c"},{"index":2,"name":"resurrect_unit","unit":"u3","group":"stack","group_id":"s"},{"index":3,"name":"build","building":"barracks","title":"Barracks","cost":"50 gold"},{"index":4,"name":"attack_stack","stack":"s","target":"e"},{"index":5,"name":"attack_ruin","stack":"s","target":"r"},{"index":6,"name":"learn_leader_upgrade","stack":"s","upgrade":"banner","title":"Banner"},{"index":7,"name":"postpone_leader_upgrade","stack":"s"},{"index":8,"name":"open_leader_upgrade","stack":"s"}]}"#;
         let request = decode_request(json).unwrap();
         assert_eq!(request.phase, Phase::World);
         assert_eq!(
@@ -660,7 +704,7 @@ mod tests {
 
     #[test]
     fn parses_a_reward_confirmation() {
-        let json = br#"{"version":9,"phase":"world","player_id":1,"turn":2,"gold":3,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"leader_upgrade":null,"hotseat_turn":null,"reward":"You are victorious!\nYou found treasure.\nGold 200","dialog":null,"battle_units":[],"commands":[{"index":0,"name":"confirm"}]}"#;
+        let json = br#"{"version":10,"phase":"world","player_id":1,"turn":2,"gold":3,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"map":null,"objects":[],"leader_upgrade":null,"hotseat_turn":null,"reward":"You are victorious!\nYou found treasure.\nGold 200","dialog":null,"battle_units":[],"commands":[{"index":0,"name":"confirm"}]}"#;
         let request = decode_request(json).unwrap();
         assert_eq!(request.commands, vec![Command::Confirm]);
         assert_eq!(
@@ -671,7 +715,7 @@ mod tests {
 
     #[test]
     fn parses_a_hotseat_turn_request() {
-        let json = br#"{"version":9,"phase":"world","player_id":1,"turn":2,"gold":0,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"leader_upgrade":null,"hotseat_turn":{"player_id":2,"lord_name":"Player2","race_name":"Undead Hordes"},"reward":null,"dialog":null,"battle_units":[],"commands":[{"index":0,"name":"continue_hotseat_turn"}]}"#;
+        let json = br#"{"version":10,"phase":"world","player_id":1,"turn":2,"gold":0,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"map":null,"objects":[],"leader_upgrade":null,"hotseat_turn":{"player_id":2,"lord_name":"Player2","race_name":"Undead Hordes"},"reward":null,"dialog":null,"battle_units":[],"commands":[{"index":0,"name":"continue_hotseat_turn"}]}"#;
         let request = decode_request(json).unwrap();
         assert_eq!(request.commands, vec![Command::ContinueHotseatTurn]);
         let hotseat = request.hotseat_turn.unwrap();
@@ -683,7 +727,7 @@ mod tests {
 
     #[test]
     fn parses_a_tool_decision_with_a_unicode_report() {
-        let response = br#"{"jsonrpc":"2.0","id":1,"result":{"status":"ready","decision":"0123456789abcdef0123456789abcdef","snapshot":{"version":9,"phase":"world","player_id":1,"turn":2,"gold":3,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"leader_upgrade":null,"hotseat_turn":null,"reward":null,"dialog":null,"battle_units":[],"commands":[{"index":0,"name":"end_turn"}]},"report":"\uD83D\uDDE1"}}"#;
+        let response = br#"{"jsonrpc":"2.0","id":1,"result":{"status":"ready","decision":"0123456789abcdef0123456789abcdef","snapshot":{"version":10,"phase":"world","player_id":1,"turn":2,"gold":3,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"map":null,"objects":[],"leader_upgrade":null,"hotseat_turn":null,"reward":null,"dialog":null,"battle_units":[],"commands":[{"index":0,"name":"end_turn"}]},"report":"\uD83D\uDDE1"}}"#;
         let result = decode_tool_result(response).unwrap();
         assert_eq!(
             result.decision.as_deref(),
@@ -694,8 +738,40 @@ mod tests {
     }
 
     #[test]
+    fn parses_map_objects_and_site_actions() {
+        let json = br#"{"version":10,"phase":"world","player_id":1,"turn":2,"gold":0,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"map":{"width":2,"height":2,"rows":["04","AV"]},"objects":[{"id":"m","kind":"merchant","name":"Merchant","own":false,"x":0,"y":0,"entrance_x":1,"entrance_y":1},{"id":"b","kind":"bag","name":"Bag","own":false,"x":1,"y":0,"entrance_x":1,"entrance_y":0}],"leader_upgrade":null,"hotseat_turn":null,"reward":null,"dialog":null,"battle_units":[],"commands":[{"index":0,"name":"pick_up_bag","stack":"s","bag":"b","x":1,"y":0},{"index":1,"name":"visit_site","stack":"s","site":"m","title":"Merchant","x":1,"y":1}]}"#;
+        let request = decode_request(json).unwrap();
+        assert_eq!(request.commands.len(), 2);
+        assert_eq!(
+            request.commands[0],
+            Command::PickUpBag {
+                stack: "s".into(),
+                bag: "b".into(),
+                x: 1,
+                y: 0,
+            }
+        );
+        assert_eq!(
+            request.commands[1],
+            Command::VisitSite {
+                stack: "s".into(),
+                site: "m".into(),
+                title: "Merchant".into(),
+                x: 1,
+                y: 1,
+            }
+        );
+        let map = request.map.unwrap();
+        assert_eq!(map.cell(0, 0), Some(0));
+        assert_eq!(map.cell(1, 0), Some(4));
+        assert_eq!(map.cell(1, 1), Some(31));
+        assert_eq!(request.objects[0].kind, "merchant");
+        assert_eq!(request.objects[1].id, "b");
+    }
+
+    #[test]
     fn parses_a_dialog_confirmation() {
-        let json = br#"{"version":9,"phase":"world","player_id":1,"turn":2,"gold":3,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"leader_upgrade":null,"hotseat_turn":null,"reward":null,"dialog":{"speaker":"Squire","text":"Greetings, milord."},"battle_units":[],"commands":[{"index":0,"name":"confirm"}]}"#;
+        let json = br#"{"version":10,"phase":"world","player_id":1,"turn":2,"gold":3,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"map":null,"objects":[],"leader_upgrade":null,"hotseat_turn":null,"reward":null,"dialog":{"speaker":"Squire","text":"Greetings, milord."},"battle_units":[],"commands":[{"index":0,"name":"confirm"}]}"#;
         let request = decode_request(json).unwrap();
         assert_eq!(request.commands, vec![Command::Confirm]);
         let dialog = request.dialog.unwrap();
@@ -705,7 +781,7 @@ mod tests {
 
     #[test]
     fn parses_a_battle_result_confirmation() {
-        let json = br#"{"version":9,"phase":"battle","player_id":1,"turn":3,"gold":0,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"leader_upgrade":null,"hotseat_turn":null,"reward":null,"dialog":null,"battle_units":[{"id":1,"side":"attacker","own":true,"line":0,"flank":0,"hp":40,"max_hp":60,"level":1,"definition":"fighter","attack":"Damage: One adjacent cell 1 (Melee)"},{"id":2,"side":"defender","own":false,"line":1,"flank":1,"hp":0,"max_hp":30,"level":1,"definition":"raider","attack":"Damage: All units 6 (All)"}],"commands":[{"index":0,"name":"confirm"}]}"#;
+        let json = br#"{"version":10,"phase":"battle","player_id":1,"turn":3,"gold":0,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"map":null,"objects":[],"leader_upgrade":null,"hotseat_turn":null,"reward":null,"dialog":null,"battle_units":[{"id":1,"side":"attacker","own":true,"line":0,"flank":0,"hp":40,"max_hp":60,"level":1,"definition":"fighter","attack":"Damage: One adjacent cell 1 (Melee)"},{"id":2,"side":"defender","own":false,"line":1,"flank":1,"hp":0,"max_hp":30,"level":1,"definition":"raider","attack":"Damage: All units 6 (All)"}],"commands":[{"index":0,"name":"confirm"}]}"#;
         let request = decode_request(json).unwrap();
         assert_eq!(request.commands, vec![Command::Confirm]);
         assert_eq!(request.battle_units[0].hp, 40);

@@ -31,6 +31,8 @@ const LEARN_LEADER_UPGRADE: u8 = 15;
 const POSTPONE_LEADER_UPGRADE: u8 = 16;
 const OPEN_LEADER_UPGRADE: u8 = 17;
 const CONTINUE_HOTSEAT_TURN: u8 = 18;
+const PICK_UP_BAG: u8 = 19;
+const VISIT_SITE: u8 = 20;
 
 pub fn encode_request(request: &ActRequest) -> ProtocolResult<Vec<u8>> {
     if request.commands.len() > MAX_COMMANDS {
@@ -92,6 +94,29 @@ pub fn encode_request(request: &ActRequest) -> ProtocolResult<Vec<u8>> {
         write_string(&mut out, &ruin.name)?;
         write_i32(&mut out, ruin.x);
         write_i32(&mut out, ruin.y);
+    }
+    match &request.map {
+        None => out.push(0),
+        Some(map) => {
+            out.push(1);
+            write_i32(&mut out, map.width);
+            write_i32(&mut out, map.height);
+            write_count(&mut out, map.rows.len())?;
+            for row in &map.rows {
+                write_string(&mut out, row)?;
+            }
+        }
+    }
+    write_count(&mut out, request.objects.len())?;
+    for object in &request.objects {
+        write_string(&mut out, &object.id)?;
+        write_string(&mut out, &object.kind)?;
+        write_string(&mut out, &object.name)?;
+        out.push(u8::from(object.own));
+        write_i32(&mut out, object.x);
+        write_i32(&mut out, object.y);
+        write_i32(&mut out, object.entrance_x);
+        write_i32(&mut out, object.entrance_y);
     }
     write_leader_upgrade(&mut out, request.leader_upgrade.as_ref())?;
     write_hotseat_turn(&mut out, request.hotseat_turn.as_ref())?;
@@ -213,6 +238,36 @@ pub fn decode_request(bytes: &[u8]) -> ProtocolResult<ActRequest> {
             y: cursor.i32()?,
         });
     }
+    let map = if cursor.u8()? == 0 {
+        None
+    } else {
+        let width = cursor.i32()?;
+        let height = cursor.i32()?;
+        let row_count = cursor.u16()? as usize;
+        let mut rows = Vec::with_capacity(row_count);
+        for _ in 0..row_count {
+            rows.push(cursor.string()?);
+        }
+        Some(MapView {
+            width,
+            height,
+            rows,
+        })
+    };
+    let object_count = cursor.u16()? as usize;
+    let mut objects = Vec::with_capacity(object_count);
+    for _ in 0..object_count {
+        objects.push(MapObjectView {
+            id: cursor.string()?,
+            kind: cursor.string()?,
+            name: cursor.string()?,
+            own: cursor.u8()? != 0,
+            x: cursor.i32()?,
+            y: cursor.i32()?,
+            entrance_x: cursor.i32()?,
+            entrance_y: cursor.i32()?,
+        });
+    }
     let leader_upgrade = read_leader_upgrade(&mut cursor)?;
     let hotseat_turn = read_hotseat_turn(&mut cursor)?;
     let reward = read_reward(&mut cursor)?;
@@ -264,6 +319,8 @@ pub fn decode_request(bytes: &[u8]) -> ProtocolResult<ActRequest> {
         cities,
         buildings,
         ruins,
+        map,
+        objects,
         leader_upgrade,
         hotseat_turn,
         reward,
@@ -389,6 +446,27 @@ fn write_command(out: &mut Vec<u8>, command: &Command) -> ProtocolResult<()> {
             write_string(out, stack)?;
         }
         Command::ContinueHotseatTurn => out.push(CONTINUE_HOTSEAT_TURN),
+        Command::PickUpBag { stack, bag, x, y } => {
+            out.push(PICK_UP_BAG);
+            write_string(out, stack)?;
+            write_string(out, bag)?;
+            write_i32(out, *x);
+            write_i32(out, *y);
+        }
+        Command::VisitSite {
+            stack,
+            site,
+            title,
+            x,
+            y,
+        } => {
+            out.push(VISIT_SITE);
+            write_string(out, stack)?;
+            write_string(out, site)?;
+            write_string(out, title)?;
+            write_i32(out, *x);
+            write_i32(out, *y);
+        }
         Command::Confirm => out.push(CONFIRM),
     }
     Ok(())
@@ -460,6 +538,19 @@ fn read_command(cursor: &mut Cursor<'_>) -> ProtocolResult<Command> {
             stack: cursor.string()?,
         },
         CONTINUE_HOTSEAT_TURN => Command::ContinueHotseatTurn,
+        PICK_UP_BAG => Command::PickUpBag {
+            stack: cursor.string()?,
+            bag: cursor.string()?,
+            x: cursor.i32()?,
+            y: cursor.i32()?,
+        },
+        VISIT_SITE => Command::VisitSite {
+            stack: cursor.string()?,
+            site: cursor.string()?,
+            title: cursor.string()?,
+            x: cursor.i32()?,
+            y: cursor.i32()?,
+        },
         CONFIRM => Command::Confirm,
         _ => return Err(fail("unknown command")),
     })
@@ -749,6 +840,8 @@ mod tests {
             cities: vec![],
             buildings: vec![],
             ruins: vec![],
+            map: None,
+            objects: vec![],
             leader_upgrade: None,
             hotseat_turn: None,
             reward: None,
@@ -762,10 +855,10 @@ mod tests {
     fn end_turn_fixture_matches_the_host() {
         let bytes = encode_request(&sample()).unwrap();
         let expected = [
-            71, 76, 65, 71, 9, 0, 1, 1, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 1, 0, 1, 0, 115, 1, 0, 0, 0, 4,
-            0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 1, 1, 0, 1, 0, 117, 1, 0, 100, 7, 0, 0, 0, 10, 0, 0,
-            0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+            71, 76, 65, 71, 10, 0, 1, 1, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 1, 0, 1, 0, 115, 1, 0, 0, 0,
+            4, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 1, 1, 0, 1, 0, 117, 1, 0, 100, 7, 0, 0, 0, 10, 0,
+            0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
         ];
         assert_eq!(bytes, expected);
         assert_eq!(decode_request(&bytes).unwrap(), sample());
@@ -814,6 +907,21 @@ mod tests {
                 name: "Ruins".into(),
                 x: 3,
                 y: 4,
+            }],
+            map: Some(MapView {
+                width: 2,
+                height: 2,
+                rows: vec!["04".into(), "AV".into()],
+            }),
+            objects: vec![MapObjectView {
+                id: "merchant".into(),
+                kind: "merchant".into(),
+                name: "Merchant".into(),
+                own: false,
+                x: 0,
+                y: 0,
+                entrance_x: 1,
+                entrance_y: 1,
             }],
             leader_upgrade: Some(LeaderUpgradeView {
                 stack: "a".into(),
@@ -901,6 +1009,19 @@ mod tests {
                 Command::PostponeLeaderUpgrade { stack: "a".into() },
                 Command::OpenLeaderUpgrade { stack: "a".into() },
                 Command::ContinueHotseatTurn,
+                Command::PickUpBag {
+                    stack: "a".into(),
+                    bag: "bag1".into(),
+                    x: 5,
+                    y: 6,
+                },
+                Command::VisitSite {
+                    stack: "a".into(),
+                    site: "merchant".into(),
+                    title: "Merchant".into(),
+                    x: 4,
+                    y: 4,
+                },
                 Command::EndTurn,
                 Command::Confirm,
             ],

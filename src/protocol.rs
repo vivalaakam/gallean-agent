@@ -21,6 +21,8 @@ pub struct ActRequest {
     pub cities: Vec<CityView>,
     pub buildings: Vec<BuildingView>,
     pub ruins: Vec<RuinView>,
+    pub map: Option<MapView>,
+    pub objects: Vec<MapObjectView>,
     pub leader_upgrade: Option<LeaderUpgradeView>,
     pub hotseat_turn: Option<HotseatTurnView>,
     pub reward: Option<String>,
@@ -91,6 +93,39 @@ pub struct RuinView {
     pub name: String,
     pub x: i32,
     pub y: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapView {
+    pub width: i32,
+    pub height: i32,
+    pub rows: Vec<String>,
+}
+
+impl MapView {
+    pub fn cell(&self, x: i32, y: i32) -> Option<u8> {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return None;
+        }
+        let ch = self.rows.get(y as usize)?.as_bytes().get(x as usize)?;
+        Some(match ch {
+            b'0'..=b'9' => ch - b'0',
+            b'A'..=b'V' => ch - b'A' + 10,
+            _ => 31,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapObjectView {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub own: bool,
+    pub x: i32,
+    pub y: i32,
+    pub entrance_x: i32,
+    pub entrance_y: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +248,19 @@ pub enum Command {
         stack: String,
     },
     ContinueHotseatTurn,
+    PickUpBag {
+        stack: String,
+        bag: String,
+        x: i32,
+        y: i32,
+    },
+    VisitSite {
+        stack: String,
+        site: String,
+        title: String,
+        x: i32,
+        y: i32,
+    },
     Defend {
         unit: i32,
     },
@@ -275,6 +323,22 @@ impl std::fmt::Display for Command {
                 write!(formatter, "open leader upgrade for {stack}")
             }
             Command::ContinueHotseatTurn => formatter.write_str("continue hotseat turn"),
+            Command::PickUpBag { stack, bag, x, y } => {
+                write!(formatter, "pick up bag {bag} at {x},{y} with {stack}")
+            }
+            Command::VisitSite {
+                stack,
+                site,
+                title,
+                x,
+                y,
+            } => {
+                if title.is_empty() {
+                    write!(formatter, "visit {site} at {x},{y} with {stack}")
+                } else {
+                    write!(formatter, "visit {title} ({site}) at {x},{y} with {stack}")
+                }
+            }
             Command::Defend { unit } => write!(formatter, "defend {unit}"),
             Command::Wait { unit } => write!(formatter, "wait {unit}"),
             Command::Skip { unit } => write!(formatter, "skip {unit}"),
@@ -293,7 +357,7 @@ impl std::fmt::Display for Command {
     }
 }
 
-pub const VERSION: u16 = 9;
+pub const VERSION: u16 = 10;
 pub const MAX_STRING: usize = 1024;
 pub const MAX_COMMANDS: usize = 65_535;
 

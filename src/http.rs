@@ -241,7 +241,7 @@ mod tests {
             handle_connection(stream).unwrap();
         });
 
-        let body = br#"{"version":9,"phase":"world","player_id":1,"turn":1,"gold":0,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"leader_upgrade":null,"hotseat_turn":null,"reward":null,"dialog":null,"battle_units":[],"commands":[{"index":0,"name":"end_turn"}]}"#;
+        let body = br#"{"version":10,"phase":"world","player_id":1,"turn":1,"gold":0,"death_mana":0,"rune_mana":0,"life_mana":0,"infernal_mana":0,"grove_mana":0,"battle_unit":null,"stacks":[],"cities":[],"buildings":[],"ruins":[],"map":null,"objects":[],"leader_upgrade":null,"hotseat_turn":null,"reward":null,"dialog":null,"battle_units":[],"commands":[{"index":0,"name":"end_turn"}]}"#;
         let mut stream = TcpStream::connect(address).unwrap();
         let request = format!(
             "POST /v1/act HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

@@ -1,4 +1,5 @@
 mod client;
+mod sixel;
 mod tui;
 
 use std::net::SocketAddr;
@@ -32,6 +33,10 @@ struct Cli {
     /// Request exclusive control after pairing.
     #[arg(long, global = true)]
     autoplay: bool,
+
+    /// Show a schematic sixel map in the TUI (toggle with 'm').
+    #[arg(long, global = true)]
+    map: bool,
 
     /// Loopback address of the game server.
     #[arg(value_name = "IP:PORT")]
@@ -77,7 +82,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         client::AgentIdentity::load(address, cli.key_file.as_deref(), cli.key.as_deref())?;
 
     if matches!(cli.mode, Some(Mode::Tui { .. })) {
-        tui::run(identity, autoplay)
+        tui::run(identity, autoplay, cli.map)
     } else {
         tracing_subscriber::fmt()
             .with_env_filter(

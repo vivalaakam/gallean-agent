@@ -36,6 +36,8 @@ fn choose_world(request: &ActRequest) -> u16 {
     let mut best_move: Option<(u16, i32)> = None;
     let mut attack: Option<u16> = None;
     let mut attack_ruin: Option<u16> = None;
+    let mut pick_up_bag: Option<u16> = None;
+    let mut visit_site: Option<u16> = None;
     let mut exit: Option<u16> = None;
     let mut end_turn: Option<u16> = None;
     let mut continue_hotseat: Option<u16> = None;
@@ -80,6 +82,22 @@ fn choose_world(request: &ActRequest) -> u16 {
             {
                 attack_ruin.get_or_insert(index);
             }
+            Command::PickUpBag { stack, .. }
+                if request
+                    .stacks
+                    .iter()
+                    .any(|view| view.id == *stack && view.own) =>
+            {
+                pick_up_bag.get_or_insert(index);
+            }
+            Command::VisitSite { stack, .. }
+                if request
+                    .stacks
+                    .iter()
+                    .any(|view| view.id == *stack && view.own) =>
+            {
+                visit_site.get_or_insert(index);
+            }
             Command::MoveStack { stack, x, y }
                 if !enemies.is_empty()
                     && request
@@ -117,6 +135,10 @@ fn choose_world(request: &ActRequest) -> u16 {
         (index, None, "attack_enemy")
     } else if let Some(index) = attack_ruin {
         (index, None, "attack_ruin")
+    } else if let Some(index) = pick_up_bag {
+        (index, None, "pick_up_bag")
+    } else if let Some(index) = visit_site {
+        (index, None, "visit_site")
     } else if let Some((index, distance)) = best_move {
         (index, Some(distance), "nearest_enemy")
     } else if let Some(index) = exit {
@@ -319,6 +341,8 @@ mod tests {
             cities: vec![],
             buildings: vec![],
             ruins: vec![],
+            map: None,
+            objects: vec![],
             leader_upgrade: None,
             hotseat_turn: None,
             reward: None,
@@ -512,6 +536,45 @@ mod tests {
     }
 
     #[test]
+    fn picks_up_a_bag_before_walking() {
+        let request = world(
+            vec![
+                Command::MoveStack {
+                    stack: "s".into(),
+                    x: 3,
+                    y: 3,
+                },
+                Command::PickUpBag {
+                    stack: "s".into(),
+                    bag: "b1".into(),
+                    x: 2,
+                    y: 2,
+                },
+            ],
+            vec![own("s", 0, 0)],
+        );
+        assert_eq!(choose(&request).unwrap(), 1);
+    }
+
+    #[test]
+    fn visits_a_site() {
+        let request = world(
+            vec![
+                Command::EndTurn,
+                Command::VisitSite {
+                    stack: "s".into(),
+                    site: "m".into(),
+                    title: "Merchant".into(),
+                    x: 2,
+                    y: 2,
+                },
+            ],
+            vec![own("s", 0, 0)],
+        );
+        assert_eq!(choose(&request).unwrap(), 1);
+    }
+
+    #[test]
     fn attacks_the_weakest_enemy() {
         let request = ActRequest {
             version: VERSION,
@@ -529,6 +592,8 @@ mod tests {
             cities: vec![],
             buildings: vec![],
             ruins: vec![],
+            map: None,
+            objects: vec![],
             leader_upgrade: None,
             hotseat_turn: None,
             reward: None,
