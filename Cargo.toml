@@ -1,0 +1,14 @@
+[package]
+name = "gallean-agent"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "External Gallean player: decides one legal command from a world or battle snapshot"
+
+[dependencies]
+ratatui = { version = "0.30.2", features = ["crossterm"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+ring = "0.17.14"
+clap = { version = "4.6.10", features = ["derive", "env"] }
