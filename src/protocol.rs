@@ -1,4 +1,4 @@
-//! Wire document shared by the JSON and binary encodings.
+//! Game observations and legal actions used by the agent.
 //!
 //! A request lists only commands the engine has already accepted as legal.
 //! The response is the zero-based index of the command to execute.
@@ -733,4 +733,33 @@ mod tests {
         );
         assert_eq!(Phase::Battle.to_string(), "battle");
     }
+}
+
+#[derive(Debug)]
+pub struct ToolResult {
+    pub status: String,
+    pub phrase: Option<String>,
+    pub epoch: Option<String>,
+    pub sequence: Option<u64>,
+    pub session: Option<String>,
+    pub decision: Option<String>,
+    pub nonce: Option<u64>,
+    pub snapshot: Option<ActRequest>,
+    pub report: Option<String>,
+    pub play_id: Option<uuid::Uuid>,
+    pub inspected: Vec<Inspected>,
+}
+
+#[derive(Debug)]
+pub struct Inspected {
+    pub kind: String,
+    pub id: String,
+    pub text: String,
+}
+
+pub(crate) fn validate_message(text: String) -> ProtocolResult<String> {
+    if text.is_empty() || text.len() > 8 * 1024 {
+        return Err(fail("message text is missing or too long"));
+    }
+    Ok(text)
 }

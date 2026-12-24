@@ -1,17 +1,22 @@
 use core::option::Option::None;
 use gallean_agent::utils::hex;
 use sha3::{Digest, Sha3_256};
-use std::cell::Cell;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::cell::{Cell, OnceCell};
+use std::net::SocketAddr;
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use gallean_agent::credential::{Credential, CredentialError};
-use gallean_agent::json::{decode_tool_result, ToolResult};
+use gallean_agent::protobuf;
 use gallean_agent::protocol::ActRequest;
+use gallean_agent::protocol::ToolResult;
+use prost::Message;
+use protobuf::game_control_client::GameControlClient;
+use protobuf::{ControlArguments, ControlCommand, ToolKind};
+use tokio::runtime::Runtime;
+use tonic::transport::{Channel, Endpoint};
 
-const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
+const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -23,12 +28,12 @@ pub enum ClientError {
     NoEpoch,
     #[error("the game did not provide a signing sequence")]
     NoSequence,
-    #[error("the game server returned an invalid HTTP response")]
-    InvalidResponse,
-    #[error("the game server rejected the HTTP request")]
-    Rejected,
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Runtime(#[from] std::io::Error),
+    #[error(transparent)]
+    Transport(#[from] tonic::transport::Error),
+    #[error(transparent)]
+    Rpc(#[from] Box<tonic::Status>),
     #[error(transparent)]
     Protocol(#[from] gallean_agent::protocol::ProtocolError),
 }
@@ -78,7 +83,7 @@ pub fn watch(
     let mut previous = None;
     let mut nonce = None;
     while !stopped() {
-        let result = connection.request("observe", &observe_arguments(false, nonce));
+        let result = connection.request(protobuf::observe(false, nonce));
         let unchanged = result
             .as_ref()
             .is_ok_and(|result| observation_unchanged(result, nonce));
@@ -116,7 +121,7 @@ pub fn play_shared(
     let mut pending = None;
     while !stopped() {
         let nonce = pending.as_ref().map(|(id, _)| *id);
-        let result = connection.request("observe", &observe_arguments(true, nonce));
+        let result = connection.request(protobuf::observe(true, nonce));
         if !result
             .as_ref()
             .is_ok_and(|result| observation_unchanged(result, nonce))
@@ -140,8 +145,7 @@ pub fn play_shared(
                 if stopped() {
                     break;
                 }
-                let arguments = format!(r#"{{"nonce":"{id}","command":{command}}}"#);
-                if let Err(error) = connection.call("act", &arguments) {
+                if let Err(error) = connection.call(protobuf::act(*id, command)) {
                     tracing::warn!(%error, "command rejected");
                 }
                 pending = None;
@@ -151,13 +155,6 @@ pub fn play_shared(
         }
     }
     Ok(())
-}
-
-pub(crate) fn observe_arguments(quick_actions: bool, nonce: Option<u64>) -> String {
-    match nonce {
-        Some(nonce) => format!(r#"{{"quick_actions":{quick_actions},"if_nonce":"{nonce}"}}"#),
-        None => format!(r#"{{"quick_actions":{quick_actions}}}"#),
-    }
 }
 
 fn observation_unchanged(result: &ToolResult, nonce: Option<u64>) -> bool {
@@ -178,17 +175,14 @@ impl<'a> GameSession<'a> {
         }
     }
 
-    pub(crate) fn request(
-        &mut self,
-        tool: &str,
-        arguments: &str,
-    ) -> Result<ToolResult, ClientError> {
-        self.connection.request(tool, arguments)
+    pub(crate) fn request(&mut self, command: ControlCommand) -> Result<ToolResult, ClientError> {
+        self.connection.request(command)
     }
 }
 
 struct Connection<'a> {
     address: SocketAddr,
+    transport: OnceCell<(Runtime, GameControlClient<Channel>)>,
     credential: Credential,
     signing: Option<Signing>,
     last_notice: Option<(String, Option<String>)>,
@@ -204,6 +198,7 @@ impl<'a> Connection<'a> {
     fn new(identity: AgentIdentity, pairing_notice: &'a dyn Fn(&str)) -> Self {
         Self {
             address: identity.address,
+            transport: OnceCell::new(),
             credential: identity.credential,
             signing: None,
             last_notice: None,
@@ -211,17 +206,16 @@ impl<'a> Connection<'a> {
         }
     }
 
-    fn call(&self, tool: &str, arguments: &str) -> Result<ToolResult, ClientError> {
+    fn call(&self, command: ControlCommand) -> Result<ToolResult, ClientError> {
         let signing = self.signing.as_ref().ok_or(ClientError::NoChallenge)?;
-        tool_call(self.address, tool, arguments, (&self.credential, signing))
+        tool_call(self, command, (&self.credential, signing))
     }
 
     fn refresh_signing(&mut self) -> Result<ToolResult, ClientError> {
-        let body = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"auth/challenge","params":{{"key_id":"{}"}}}}"#,
-            self.credential.id()
-        );
-        let mut result = call(self.address, &body, "")?;
+        let key_id = self.credential.id().to_owned();
+        let mut result = self.grpc(|runtime, mut client| {
+            runtime.block_on(client.challenge(protobuf::ChallengeRequest { key_id }))
+        })?;
         self.signing = if result.status == "challenge" {
             Some(Signing {
                 epoch: result.epoch.take().ok_or(ClientError::NoEpoch)?,
@@ -233,14 +227,14 @@ impl<'a> Connection<'a> {
         Ok(result)
     }
 
-    fn request(&mut self, tool: &str, arguments: &str) -> Result<ToolResult, ClientError> {
+    fn request(&mut self, command: ControlCommand) -> Result<ToolResult, ClientError> {
         if self.signing.is_none() {
             let challenge = self.refresh_signing()?;
             if self.signing.is_none() {
                 return Ok(challenge);
             }
         }
-        let response = self.call(tool, arguments)?;
+        let response = self.call(command)?;
         match response.status.as_str() {
             "connection_required" => {
                 let challenge = self.refresh_signing()?;
@@ -258,8 +252,13 @@ impl<'a> Connection<'a> {
             }
         }
 
-        let public_key = hex(self.credential.public_key());
-        let result = self.call("connect", &format!(r#"{{"public_key":"{public_key}"}}"#))?;
+        let result = self.call(ControlCommand {
+            tool: ToolKind::Connect as i32,
+            arguments: Some(ControlArguments {
+                public_key: Some(hex(self.credential.public_key())),
+                ..Default::default()
+            }),
+        })?;
         let notice = (result.status.clone(), result.phrase.clone());
         if self.last_notice.as_ref() != Some(&notice) {
             match (&*result.status, &result.phrase) {
@@ -287,7 +286,13 @@ pub fn play(
     let mut connection = Connection::new(identity, &pairing_notice);
 
     while !stopped() {
-        let session = match connection.request("take_control", r#"{"autoplay":true}"#) {
+        let session = match connection.request(ControlCommand {
+            tool: ToolKind::TakeControl as i32,
+            arguments: Some(ControlArguments {
+                autoplay: true,
+                ..Default::default()
+            }),
+        }) {
             Ok(result) => result.session,
             Err(error) => {
                 tracing::debug!(%error, "waiting for the game server");
@@ -295,9 +300,14 @@ pub fn play(
             }
         };
         if let Some(session) = session {
-            let arguments = format!(r#"{{"session":"{session}"}}"#);
-            let result = play_session(&connection, &arguments, &session, &mut choose, &stopped);
-            let _ = connection.call("release_control", &arguments);
+            let result = play_session(&connection, &session, &mut choose, &stopped);
+            let _ = connection.call(ControlCommand {
+                tool: ToolKind::ReleaseControl as i32,
+                arguments: Some(ControlArguments {
+                    session: Some(session),
+                    ..Default::default()
+                }),
+            });
             if let Err(error) = result {
                 tracing::warn!(%error, "control session ended");
             }
@@ -310,13 +320,18 @@ pub fn play(
 
 fn play_session(
     connection: &Connection,
-    arguments: &str,
     session: &str,
     choose: &mut impl FnMut(ActRequest) -> Option<u16>,
     stopped: &impl Fn() -> bool,
 ) -> Result<(), ClientError> {
     while !stopped() {
-        let result = connection.call("observe", arguments)?;
+        let result = connection.call(ControlCommand {
+            tool: ToolKind::Observe as i32,
+            arguments: Some(ControlArguments {
+                session: Some(session.to_owned()),
+                ..Default::default()
+            }),
+        })?;
         if !matches!(result.status.as_str(), "ready" | "waiting") {
             break;
         }
@@ -330,9 +345,15 @@ fn play_session(
             if stopped() {
                 break;
             }
-            let arguments =
-                format!(r#"{{"session":"{session}","decision":"{decision}","command":{command}}}"#);
-            connection.call("act", &arguments)?;
+            connection.call(ControlCommand {
+                tool: ToolKind::Act as i32,
+                arguments: Some(ControlArguments {
+                    session: Some(session.to_owned()),
+                    decision: Some(decision),
+                    command: Some(u32::from(command)),
+                    ..Default::default()
+                }),
+            })?;
         } else {
             std::thread::sleep(Duration::from_millis(150));
         }
@@ -342,82 +363,62 @@ fn play_session(
 }
 
 fn tool_call(
-    address: SocketAddr,
-    tool: &str,
-    arguments: &str,
+    connection: &Connection<'_>,
+    command: ControlCommand,
     (credential, signing): (&Credential, &Signing),
 ) -> Result<ToolResult, ClientError> {
-    let body = format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
-    );
     let sequence = signing
         .sequence
         .get()
         .checked_add(1)
+        .filter(|sequence| *sequence <= i64::MAX as u64)
         .ok_or(ClientError::SequenceExhausted)?;
     signing.sequence.set(sequence);
-    let message = format!("{}\n{sequence}\n{body}", signing.epoch);
-    let signature = hex(credential.sign(message.as_bytes()).as_ref());
-    let headers = format!("X-Gallean-Key: {}\r\nX-Gallean-Sequence: {sequence}\r\nX-Gallean-Signature: {signature}\r\n", credential.id());
-    call(address, &body, &headers)
+    let mut message = format!("{}\n{sequence}\n", signing.epoch).into_bytes();
+    message.extend_from_slice(&command.encode_to_vec());
+    let request = protobuf::SignedCommand {
+        key_id: credential.id().to_owned(),
+        sequence,
+        signature: credential.sign(&message).as_ref().to_vec(),
+        command: Some(command),
+    };
+    connection.grpc(|runtime, mut client| runtime.block_on(client.execute(request)))
 }
 
-fn call(address: SocketAddr, body: &str, headers: &str) -> Result<ToolResult, ClientError> {
-    let timeout = Duration::from_secs(3);
-    let mut stream = TcpStream::connect_timeout(&address, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    write!(
-        stream,
-        "POST /mcp HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
-        body.len()
-    )?;
-    let mut response = Vec::new();
-    stream.take(MAX_RESPONSE).read_to_end(&mut response)?;
-    let headers_end = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or(ClientError::InvalidResponse)?;
-    if !response.starts_with(b"HTTP/1.1 200 ") {
-        return Err(ClientError::Rejected);
+impl Connection<'_> {
+    fn grpc(
+        &self,
+        call: impl FnOnce(
+            &Runtime,
+            GameControlClient<Channel>,
+        ) -> Result<tonic::Response<protobuf::ControlResult>, tonic::Status>,
+    ) -> Result<ToolResult, ClientError> {
+        let (runtime, client) = match self.transport.get() {
+            Some(transport) => transport,
+            None => {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let timeout = Duration::from_secs(3);
+                let endpoint = Endpoint::from_shared(format!("http://{}", self.address))?
+                    .connect_timeout(timeout)
+                    .timeout(timeout);
+                let channel = runtime.block_on(async { endpoint.connect_lazy() });
+                let client =
+                    GameControlClient::new(channel).max_decoding_message_size(MAX_RESPONSE);
+                self.transport.get_or_init(|| (runtime, client))
+            }
+        };
+        let result = call(runtime, client.clone())
+            .map_err(Box::new)?
+            .into_inner();
+        Ok(protobuf::decode_result(result)?)
     }
-    Ok(decode_tool_result(&response[headers_end + 4..])?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
-    use std::io::{BufRead, BufReader};
-    use std::net::TcpListener;
-
-    fn read_request(stream: &mut TcpStream) -> String {
-        let mut reader = BufReader::new(stream);
-        let mut length = 0;
-        loop {
-            let mut line = String::new();
-            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-            if line == "\r\n" {
-                break;
-            }
-            if let Some(value) = line.strip_prefix("Content-Length: ") {
-                length = value.trim().parse().unwrap();
-            }
-        }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).unwrap();
-        String::from_utf8(body).unwrap()
-    }
-
-    fn send_response(stream: &mut TcpStream, response: &str) {
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{response}",
-            response.len()
-        )
-        .unwrap();
-    }
-
     #[test]
     fn hex_seed_uses_the_expected_ed25519_identity() {
         // RFC 8032, section 7.1, test 1.
@@ -438,42 +439,87 @@ mod tests {
     }
 
     #[test]
-    fn read_only_observation_is_signed() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    fn observation_sends_the_signed_protobuf_command() {
+        use prost::Message;
+        use protobuf::game_control_server::{GameControl, GameControlServer};
+        use tonic::{Request, Response, Status};
+
+        struct TestGame {
+            key: [u8; 32],
+        }
+
+        #[tonic::async_trait]
+        impl GameControl for TestGame {
+            async fn challenge(
+                &self,
+                _: Request<protobuf::ChallengeRequest>,
+            ) -> Result<Response<protobuf::ControlResult>, Status> {
+                Ok(Response::new(protobuf::ControlResult {
+                    status: protobuf::ControlStatus::Challenge as i32,
+                    epoch: Some("0123456789abcdef0123456789abcdef".into()),
+                    sequence: Some(0),
+                    ..Default::default()
+                }))
+            }
+
+            async fn execute(
+                &self,
+                request: Request<protobuf::SignedCommand>,
+            ) -> Result<Response<protobuf::ControlResult>, Status> {
+                let request = request.into_inner();
+                let mut message = b"0123456789abcdef0123456789abcdef\n1\n".to_vec();
+                let command = request.command.unwrap();
+                message.extend_from_slice(&command.encode_to_vec());
+                ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, self.key)
+                    .verify(&message, &request.signature)
+                    .map_err(|_| Status::unauthenticated("invalid signature"))?;
+                assert_eq!(request.sequence, 1);
+                assert_eq!(command.tool, ToolKind::Observe as i32);
+                Ok(Response::new(protobuf::ControlResult {
+                    status: protobuf::ControlStatus::Waiting as i32,
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let listener = std::net::TcpListener::bind((DEFAULT_ADDRESS.ip(), 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
-        let id = "0123456789abcdef0123456789abcdef";
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let body = read_request(&mut stream);
-            assert!(
-                body.contains(r#""name":"observe","arguments":{}"#),
-                "{body}"
-            );
-            send_response(
-                &mut stream,
-                r#"{"jsonrpc":"2.0","id":1,"result":{"status":"unavailable"}}"#,
-            );
-        });
-        let connection = Connection {
-            address,
-            credential: AgentIdentity::load(DEFAULT_ADDRESS, None)
-                .unwrap()
-                .credential,
-            signing: Some(Signing {
-                epoch: id.into(),
-                sequence: Cell::new(1),
-            }),
-            last_notice: None,
-            pairing_notice: &|_| {},
+        let identity = AgentIdentity::load(address, Some(&"01".repeat(32))).unwrap();
+        let service = TestGame {
+            key: identity.credential.public_key().try_into().unwrap(),
         };
+        let (stop, shutdown) = tokio::sync::oneshot::channel::<()>();
+        let server = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let incoming = tokio_stream::wrappers::TcpListenerStream::new(
+                        tokio::net::TcpListener::from_std(listener).unwrap(),
+                    );
+                    tonic::transport::Server::builder()
+                        .add_service(GameControlServer::new(service))
+                        .serve_with_incoming_shutdown(incoming, async {
+                            let _ = shutdown.await;
+                        })
+                        .await
+                        .unwrap()
+                });
+        });
+
+        let mut connection = Connection::new(identity, &|_| {});
+        connection.refresh_signing().unwrap();
         assert_eq!(
-            connection.call("observe", "{}").unwrap().status,
-            "unavailable"
+            connection
+                .call(protobuf::observe(false, None))
+                .unwrap()
+                .status,
+            "waiting"
         );
-        assert_eq!(connection.signing.unwrap().sequence.get(), 2);
+        drop(connection);
+        stop.send(()).unwrap();
         server.join().unwrap();
     }
 }

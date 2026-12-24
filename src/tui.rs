@@ -1225,7 +1225,7 @@ mod tests {
     #[test]
     fn decision_prompt_puts_game_cards_ahead_of_the_actions() {
         let (turn, _reply) = turn(vec![Command::EndTurn]);
-        let cards = vec![gallean_agent::json::Inspected {
+        let cards = vec![gallean_agent::protocol::Inspected {
             kind: "unit".into(),
             id: "hero".into(),
             text: "Squire level 1 hp 40/40\nArmor 5".into(),

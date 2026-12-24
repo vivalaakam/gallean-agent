@@ -11,7 +11,7 @@ use gallean_agent::protocol::Command;
 use studio::{ask_decision, redact};
 use uuid::Uuid;
 
-use crate::client::{self, AgentIdentity, GameSession};
+use crate::client::{AgentIdentity, GameSession};
 use crate::tui::{
     decision_action_prompt, decision_kind_prompt, DECISION_INSTRUCTIONS, KIND_INSTRUCTIONS,
 };
@@ -27,7 +27,7 @@ pub fn run(
     let mut skipped = None;
     let mut hold: Option<(gallean_agent::protocol::ActRequest, Instant)> = None;
     loop {
-        let result = session.request("observe", &client::observe_arguments(true, skipped));
+        let result = session.request(gallean_agent::protobuf::observe(true, skipped));
         let ready = match result {
             Ok(result) => result,
             Err(error) => {
@@ -67,7 +67,10 @@ pub fn run(
             None => Vec::new(),
         };
         let details = session
-            .request("inspect", "{}")
+            .request(gallean_agent::protobuf::ControlCommand {
+                tool: gallean_agent::protobuf::ToolKind::Inspect as i32,
+                ..Default::default()
+            })
             .ok()
             .filter(|result| result.status == "ready")
             .map(|result| result.inspected)
@@ -82,8 +85,7 @@ pub fn run(
             .map(|command| command.to_string())
             .unwrap_or_default();
         tracing::info!(index, %action, "decision");
-        let arguments = format!(r#"{{"nonce":"{nonce}","command":{index}}}"#);
-        if let Err(error) = session.request("act", &arguments) {
+        if let Err(error) = session.request(gallean_agent::protobuf::act(nonce, index)) {
             tracing::warn!(%error, "command rejected");
         } else {
             if let Some(id) = play_id {
@@ -261,7 +263,7 @@ fn command_fact(command: &Command) -> Option<String> {
 fn choose_command(
     model: &str,
     snapshot: &gallean_agent::protocol::ActRequest,
-    details: &[gallean_agent::json::Inspected],
+    details: &[gallean_agent::protocol::Inspected],
     history: &[gallean_agent::memory::TurnNote],
 ) -> Result<Option<(u16, String)>, studio::DecisionError> {
     let groups = group_actions(snapshot);

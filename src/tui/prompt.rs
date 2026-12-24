@@ -9,7 +9,7 @@ pub(crate) const DECISION_INSTRUCTIONS: &str = "Choose one legal action shown on
 #[cfg(test)]
 pub(crate) fn decision_prompt(
     request: &ActRequest,
-    details: &[gallean_agent::json::Inspected],
+    details: &[gallean_agent::protocol::Inspected],
     history: &[gallean_agent::memory::TurnNote],
 ) -> String {
     let situation = situation_text(Some(request), SituationTab::All);
@@ -116,7 +116,7 @@ pub(crate) fn decision_kind_prompt(
 
 pub(crate) fn decision_action_prompt(
     request: &ActRequest,
-    details: &[gallean_agent::json::Inspected],
+    details: &[gallean_agent::protocol::Inspected],
     history: &[gallean_agent::memory::TurnNote],
     kind: &str,
     blurb: &str,
@@ -193,11 +193,11 @@ fn history_text(notes: &[gallean_agent::memory::TurnNote]) -> String {
     body
 }
 
-fn details_text(screen: &str, cards: &[gallean_agent::json::Inspected]) -> String {
+fn details_text(screen: &str, cards: &[gallean_agent::protocol::Inspected]) -> String {
     if cards.is_empty() {
         return String::new();
     }
-    let mut ranked: Vec<&gallean_agent::json::Inspected> = cards.iter().collect();
+    let mut ranked: Vec<&gallean_agent::protocol::Inspected> = cards.iter().collect();
     ranked.sort_by_key(|card| {
         let mentioned = screen
             .split(|character: char| !character.is_ascii_alphanumeric())

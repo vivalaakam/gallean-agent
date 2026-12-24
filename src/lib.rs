@@ -1,11 +1,10 @@
-pub mod binary;
 pub mod credential;
-mod http;
-pub mod json;
+mod grpc;
 pub mod knowledge;
 pub mod memory;
 pub mod policy;
+pub mod protobuf;
 pub mod protocol;
 pub mod utils;
 
-pub use http::{handle_connection, serve, serve_with};
+pub use grpc::serve;
