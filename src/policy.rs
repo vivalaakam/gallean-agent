@@ -1,13 +1,21 @@
 use crate::protocol::{ActRequest, Command, Phase};
 
+#[derive(Debug, thiserror::Error)]
+pub enum PolicyError {
+    #[error("no legal commands in the snapshot")]
+    Empty,
+    #[error("the chosen command is missing from the snapshot")]
+    Missing,
+}
+
 /// Picks one offered command.
 ///
 /// On the map it walks toward the nearest visible enemy stack, leaves a city
 /// when it cannot, and otherwise ends the turn. In battle it attacks the
 /// lowest-hitpoint enemy, then defends, then skips.
-pub fn choose(request: &ActRequest) -> Result<u16, String> {
+pub fn choose(request: &ActRequest) -> Result<u16, PolicyError> {
     if request.commands.is_empty() {
-        return Err("no commands".into());
+        return Err(PolicyError::Empty);
     }
     let index = match request.phase {
         Phase::World => choose_world(request),
@@ -16,7 +24,7 @@ pub fn choose(request: &ActRequest) -> Result<u16, String> {
     usize::from(index)
         .lt(&request.commands.len())
         .then_some(index)
-        .ok_or_else(|| "chosen command is missing".into())
+        .ok_or(PolicyError::Missing)
 }
 
 fn choose_world(request: &ActRequest) -> u16 {

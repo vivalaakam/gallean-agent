@@ -6,10 +6,16 @@ publish = false
 description = "External Gallean player: decides one legal command from a world or battle snapshot"
 
 [dependencies]
-ratatui = { version = "0.30.2", features = ["crossterm", "unstable-rendered-line-info"] }
+ratatui = { version = "0.30.2", features = [
+  "crossterm",
+  "unstable-rendered-line-info",
+] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 ring = "0.17.14"
 clap = { version = "4.6.10", features = ["derive", "env"] }
-rusqlite = { version = "0.32.1", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+thiserror = "2.0.24"
+uuid = { version = "1.30.0", features = ["v4", "v5"] }
+sha3 = "0.12.0"

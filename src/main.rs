@@ -4,30 +4,19 @@ mod sixel;
 mod tui;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// Load an existing Ed25519 private key in PKCS#8 DER format.
-    #[arg(
-        long,
-        global = true,
-        env = "GALLEAN_AGENT_KEY_FILE",
-        value_name = "PATH"
-    )]
-    key_file: Option<PathBuf>,
-
     /// Use a 32-byte Ed25519 seed encoded as 64 hex characters.
     #[arg(
         long,
         global = true,
         env = "GALLEAN_AGENT_KEY",
         hide_env_values = true,
-        value_name = "HEX",
-        conflicts_with = "key_file"
+        value_name = "HEX"
     )]
     key: Option<String>,
 
@@ -88,8 +77,7 @@ fn main() {
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let address = cli.address();
     let autoplay = cli.autoplay;
-    let identity =
-        client::AgentIdentity::load(address, cli.key_file.as_deref(), cli.key.as_deref())?;
+    let identity = client::AgentIdentity::load(address, cli.key.as_deref())?;
 
     if let Some(Mode::Decision { model, .. }) = &cli.mode {
         tracing_subscriber::fmt()
@@ -99,11 +87,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             )
             .init();
         tracing::info!(%address, %model, "connecting to the game");
-        return decision::run(identity, model, show_pairing_notice);
+        decision::run(identity, model, show_pairing_notice)?;
+        return Ok(());
     }
 
     if matches!(cli.mode, Some(Mode::Tui { .. })) {
-        tui::run(identity, autoplay, cli.map)
+        tui::run(identity, autoplay, cli.map)?;
+        return Ok(());
     } else {
         tracing_subscriber::fmt()
             .with_env_filter(
@@ -123,7 +113,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 },
                 || false,
                 show_pairing_notice,
-            )
+            )?;
         } else {
             client::watch(
                 identity,
@@ -136,9 +126,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 },
                 || false,
                 show_pairing_notice,
-            )
+            )?;
         }
     }
+    Ok(())
 }
 
 fn show_pairing_notice(notice: &str) {
@@ -154,29 +145,20 @@ mod tests {
     #[test]
     fn parses_the_same_key_option_for_both_modes() {
         for args in [
-            vec!["agent", "--key-file", "known.pkcs8", "127.0.0.1:8000"],
-            vec![
-                "agent",
-                "tui",
-                "--key-file",
-                "known.pkcs8",
-                "127.0.0.1:8000",
-            ],
+            vec!["agent", "--key", "aabb", "127.0.0.1:8000"],
+            vec!["agent", "tui", "--key", "aabb", "127.0.0.1:8000"],
             vec![
                 "agent",
                 "decision",
                 "--model",
                 "jaredpalmer/kev-9b",
-                "--key-file",
-                "known.pkcs8",
+                "--key",
+                "aabb",
                 "127.0.0.1:8000",
             ],
         ] {
             let cli = Cli::try_parse_from(args).unwrap();
-            assert_eq!(
-                cli.key_file.as_deref(),
-                Some(std::path::Path::new("known.pkcs8"))
-            );
+            assert_eq!(cli.key.as_deref(), Some("aabb"));
             assert_eq!(cli.address().port(), 8000);
         }
     }

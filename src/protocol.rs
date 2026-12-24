@@ -633,16 +633,9 @@ pub fn formation_slot(line: i32, flank: i32) -> String {
 pub const MAX_STRING: usize = 16_384;
 pub const MAX_COMMANDS: usize = 65_535;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
 pub struct ProtocolError(pub String);
-
-impl std::fmt::Display for ProtocolError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ProtocolError {}
 
 pub type ProtocolResult<T> = Result<T, ProtocolError>;
 

@@ -1,38 +1,26 @@
-use std::io::{self, BufRead, IsTerminal, Read, Write};
-use std::net::TcpStream;
-use std::path::PathBuf;
-use std::process::Stdio;
+mod body;
+mod json;
+mod studio;
+
+use std::io::{self, IsTerminal, Write};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use body::choice_body;
 use gallean_agent::protocol::Command;
+use studio::{ask_decision, redact};
+use uuid::Uuid;
 
 use crate::client::{self, AgentIdentity, GameSession};
 use crate::tui::{
     decision_action_prompt, decision_kind_prompt, DECISION_INSTRUCTIONS, KIND_INSTRUCTIONS,
 };
 
-const MAX_CHOICES: usize = 255;
-const MAX_STATE_CHARS: usize = 200_000;
-const MAX_QUESTION_CHARS: usize = 20_000;
-const MAX_HTTP_RESPONSE: usize = 2 * 1024 * 1024;
-/// The first Decision API call loads the model and can take several minutes.
-const DECISION_READ_TIMEOUT: Duration = Duration::from_secs(600);
-const PLACEHOLDER_KEY: &str = "sk-unsloth-YOUR_KEY";
-const STUDIO_TOKEN_PROGRAM: &str = "\
-from unsloth_cli._inference import _studio_token
-import sys
-token = _studio_token()
-if not token:
-    sys.exit(1)
-sys.stdout.write(token)
-";
-
 pub fn run(
     identity: AgentIdentity,
     model: &str,
     pairing_notice: impl Fn(&str),
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), studio::DecisionError> {
     let pairing_notice = &pairing_notice as &dyn Fn(&str);
     let mut session = GameSession::new(identity, pairing_notice);
     let memory = gallean_agent::memory::SessionMemory::open_default()?;
@@ -70,8 +58,8 @@ pub fn run(
         }
         hold = None;
 
-        let play_id = ready.play_id.clone();
-        let history = match play_id.as_deref() {
+        let play_id = ready.play_id;
+        let history = match play_id.as_ref().map(Uuid::to_string).as_deref() {
             Some(id) => memory.recent(id, 40).unwrap_or_else(|error| {
                 tracing::warn!(%error, "could not read the session memory");
                 Vec::new()
@@ -98,7 +86,7 @@ pub fn run(
         if let Err(error) = session.request("act", &arguments) {
             tracing::warn!(%error, "command rejected");
         } else {
-            if let Some(id) = play_id.as_deref() {
+            if let Some(id) = play_id {
                 let action_line = format!(
                     "{index}. {}",
                     crate::tui::command_line(
@@ -106,7 +94,9 @@ pub fn run(
                         &snapshot
                     )
                 );
-                if let Err(error) = memory.record(id, snapshot.turn, &inputs, &action_line) {
+                if let Err(error) =
+                    memory.record(&id.to_string(), snapshot.turn, &inputs, &action_line)
+                {
                     tracing::warn!(%error, "could not store the decision");
                 }
             }
@@ -115,7 +105,7 @@ pub fn run(
     }
 }
 
-fn approve_on_console(prompt: &str) -> Result<bool, Box<dyn std::error::Error>> {
+fn approve_on_console(prompt: &str) -> Result<bool, studio::DecisionError> {
     let mut stdout = io::stdout();
     writeln!(stdout, "\n{prompt}")?;
     if !io::stdin().is_terminal() {
@@ -273,7 +263,7 @@ fn choose_command(
     snapshot: &gallean_agent::protocol::ActRequest,
     details: &[gallean_agent::json::Inspected],
     history: &[gallean_agent::memory::TurnNote],
-) -> Result<Option<(u16, String)>, Box<dyn std::error::Error>> {
+) -> Result<Option<(u16, String)>, studio::DecisionError> {
     let groups = group_actions(snapshot);
     if groups.is_empty() {
         tracing::warn!("no legal actions to choose");
@@ -375,759 +365,6 @@ fn choose_command(
     }
 }
 
-fn catalog_model(model: &str) -> &str {
-    match model.trim() {
-        "jaredpalmer/kev-9b" => "kev-9b",
-        "jaredpalmer/kev-4b" => "kev-4b",
-        "jaredpalmer/kev-0.8b" => "kev-0.8b",
-        other => other,
-    }
-}
-
-fn decision_body(model: &str, state: &str, actions: &[String]) -> Result<String, String> {
-    let options: Vec<(String, String)> = actions
-        .iter()
-        .enumerate()
-        .map(|(index, action)| (index.to_string(), action.clone()))
-        .collect();
-    choice_body(model, state, "action", DECISION_INSTRUCTIONS, &options)
-}
-
-fn choice_body(
-    model: &str,
-    state: &str,
-    question: &str,
-    instructions: &str,
-    options: &[(String, String)],
-) -> Result<String, String> {
-    if options.is_empty() {
-        return Err("no legal actions to choose".into());
-    }
-    if options.len() > MAX_CHOICES {
-        return Err(format!(
-            "too many legal actions for one decision ({}; the Decision API allows {MAX_CHOICES})",
-            options.len()
-        ));
-    }
-    if state.chars().count() > MAX_STATE_CHARS {
-        return Err(format!(
-            "the decision state is longer than {MAX_STATE_CHARS} characters"
-        ));
-    }
-    let measured = python_question(instructions, options);
-    if question.chars().count() + measured.chars().count() > MAX_QUESTION_CHARS {
-        return Err(format!(
-            "the decision question is longer than {MAX_QUESTION_CHARS} characters"
-        ));
-    }
-    let mut body = String::new();
-    body.push_str("{\"state\":");
-    push_json_string(&mut body, state);
-    body.push_str(",\"model\":");
-    push_json_string(&mut body, catalog_model(model));
-    body.push_str(",\"questions\":{");
-    push_json_string(&mut body, question);
-    body.push(':');
-    write_question(&mut body, instructions, options);
-    body.push('}');
-    body.push('}');
-    Ok(body)
-}
-
-/// Spaced the way Python `json.dumps` sizes a choice question (`ensure_ascii=False`).
-fn python_question(instructions: &str, options: &[(String, String)]) -> String {
-    let mut out = String::from("{\"type\": \"choice\", \"instructions\": ");
-    push_json_string(&mut out, instructions);
-    out.push_str(", \"criteria\": {");
-    for (index, (key, description)) in options.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        push_json_string(&mut out, key);
-        out.push_str(": ");
-        push_json_string(&mut out, description);
-    }
-    out.push_str("}}");
-    out
-}
-
-fn write_question(out: &mut String, instructions: &str, options: &[(String, String)]) {
-    out.push_str("{\"type\":\"choice\",\"instructions\":");
-    push_json_string(out, instructions);
-    out.push_str(",\"criteria\":{");
-    for (index, (key, description)) in options.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        push_json_string(out, key);
-        out.push(':');
-        push_json_string(out, description);
-    }
-    out.push_str("}}");
-}
-
-fn push_json_string(out: &mut String, value: &str) {
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{code:04x}", code = ch as u32)),
-            ch => out.push(ch),
-        }
-    }
-    out.push('"');
-}
-
-fn ask_decision(body: &str, question: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let base = studio_base();
-    let (host, port) = parse_studio_http(&base)?;
-    let token = studio_token()?;
-    if !token_is_safe(&token) {
-        return Err("the Studio token cannot be sent as an HTTP header".into());
-    }
-    let response = post_decision(&base, &host, port, &token, body)?;
-    decision_answer(&response, question).map_err(Into::into)
-}
-
-fn studio_base() -> String {
-    std::env::var("UNSLOTH_STUDIO_URL")
-        .ok()
-        .map(|value| value.trim().trim_end_matches('/').to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:8888".to_owned())
-}
-
-fn parse_studio_http(url: &str) -> Result<(String, u16), String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or("the Decision API URL must be http:// on loopback")?;
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() {
-        return Err("the Decision API URL has no host".into());
-    }
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-        let (host, port) = rest
-            .split_once(']')
-            .ok_or("the Decision API URL has a bad IPv6 host")?;
-        let port = match port {
-            "" => 80,
-            port => port
-                .strip_prefix(':')
-                .ok_or("the Decision API URL has a bad port")?
-                .parse()
-                .map_err(|_| "the Decision API URL has a bad port")?,
-        };
-        (host.to_owned(), port)
-    } else if let Some((host, port)) = authority.rsplit_once(':') {
-        if host.is_empty() {
-            return Err("the Decision API URL has no host".into());
-        }
-        (
-            host.to_owned(),
-            port.parse()
-                .map_err(|_| "the Decision API URL has a bad port")?,
-        )
-    } else {
-        (authority.to_owned(), 80)
-    };
-    if !is_loopback_host(&host) {
-        return Err("Decision API credentials are only sent to a loopback Studio".into());
-    }
-    Ok((host, port))
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    let host = host.trim().trim_matches(['[', ']']);
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
-fn token_is_safe(token: &str) -> bool {
-    !token.is_empty()
-        && token.bytes().all(|byte| {
-            byte.is_ascii() && !byte.is_ascii_whitespace() && byte != b'"' && byte != b'\\'
-        })
-}
-
-fn studio_token() -> Result<String, Box<dyn std::error::Error>> {
-    if let Ok(key) = std::env::var("UNSLOTH_API_KEY") {
-        let key = key.trim();
-        if key == PLACEHOLDER_KEY {
-            return Err("UNSLOTH_API_KEY is the example placeholder. Unset it to use the local Studio login, or set a real key.".into());
-        }
-        if !key.is_empty() {
-            return Ok(key.to_owned());
-        }
-    }
-    let script = find_on_path("unsloth")?;
-    let python = interpreter(&script)?;
-    let output = std::process::Command::new(python)
-        .arg("-c")
-        .arg(STUDIO_TOKEN_PROGRAM)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("could not run the Unsloth interpreter: {error}"))?;
-    if !output.status.success() {
-        let stderr = clip(&redact(&String::from_utf8_lossy(&output.stderr)));
-        return Err(format!("could not get a Studio token: {stderr}").into());
-    }
-    let text = String::from_utf8(output.stdout).map_err(|_| "the Studio token was not utf-8")?;
-    let token = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .next_back()
-        .unwrap_or("")
-        .to_owned();
-    if token.is_empty() {
-        return Err("Studio did not return a token".into());
-    }
-    Ok(token)
-}
-
-fn find_on_path(name: &str) -> Result<PathBuf, String> {
-    let path = std::env::var_os("PATH").ok_or_else(|| "PATH is not set".to_owned())?;
-    for directory in std::env::split_paths(&path) {
-        let candidate = directory.join(name);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    Err(format!("{name} is not on PATH"))
-}
-
-fn interpreter(script: &std::path::Path) -> Result<PathBuf, String> {
-    let file = std::fs::File::open(script)
-        .map_err(|error| format!("could not read {}: {error}", script.display()))?;
-    let mut line = String::new();
-    std::io::BufReader::new(file)
-        .read_line(&mut line)
-        .map_err(|error| format!("could not read {}: {error}", script.display()))?;
-    let rest = line
-        .trim()
-        .strip_prefix("#!")
-        .ok_or_else(|| format!("{} has no shebang", script.display()))?
-        .trim();
-    let mut parts = rest.split_whitespace();
-    let program = parts
-        .next()
-        .ok_or_else(|| format!("{} has an empty shebang", script.display()))?;
-    if program.ends_with("/env") {
-        let name = parts
-            .next()
-            .ok_or_else(|| "the unsloth shebang names env without an interpreter".to_owned())?;
-        return find_on_path(name);
-    }
-    Ok(PathBuf::from(program))
-}
-
-fn post_decision(
-    base: &str,
-    host: &str,
-    port: u16,
-    token: &str,
-    body: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let host_header = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-    let mut request = format!(
-        "POST /v1/systemone HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    request.push_str(body);
-    let mut stream = TcpStream::connect((host, port)).map_err(|error| {
-        format!(
-            "could not reach the Decision API at {}: {error}",
-            redact(base)
-        )
-    })?;
-    stream.set_read_timeout(Some(DECISION_READ_TIMEOUT))?;
-    stream.set_write_timeout(Some(Duration::from_secs(60)))?;
-    stream.write_all(request.as_bytes())?;
-    drop(request);
-    let (status, response) = read_http_response(&mut stream)?;
-    if !(200..300).contains(&status) {
-        return Err(format!("Decision API HTTP {status}: {}", api_message(&response)).into());
-    }
-    Ok(response)
-}
-
-fn read_http_response(stream: &mut TcpStream) -> Result<(u16, String), String> {
-    let mut buf = Vec::new();
-    let header_end = loop {
-        if let Some(end) = find_subsequence(&buf, b"\r\n\r\n") {
-            break end;
-        }
-        if read_some(stream, &mut buf)? == 0 {
-            return Err("Decision API closed before the response headers".into());
-        }
-    };
-    let headers = std::str::from_utf8(&buf[..header_end])
-        .map_err(|_| "Decision API headers are not utf-8".to_owned())?;
-    let status = http_status(headers)?;
-    let mut body = buf[header_end + 4..].to_vec();
-    let chunked = header_value(headers, "transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
-    let content_length =
-        header_value(headers, "content-length").and_then(|value| value.parse().ok());
-    if chunked {
-        body = decode_chunked(body, |pending| read_some(stream, pending))?;
-    } else if let Some(length) = content_length {
-        if length > MAX_HTTP_RESPONSE {
-            return Err("Decision API response is too large".into());
-        }
-        while body.len() < length {
-            if read_some(stream, &mut body)? == 0 {
-                return Err("Decision API closed before the response body".into());
-            }
-        }
-        body.truncate(length);
-    } else {
-        while read_some(stream, &mut body)? > 0 {}
-    }
-    String::from_utf8(body)
-        .map(|text| (status, text))
-        .map_err(|_| "Decision API body is not utf-8".into())
-}
-
-fn read_some(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<usize, String> {
-    let mut tmp = [0; 8192];
-    match stream.read(&mut tmp) {
-        Ok(0) => Ok(0),
-        Ok(read) => {
-            if buf.len().saturating_add(read) > MAX_HTTP_RESPONSE {
-                return Err("Decision API response is too large".into());
-            }
-            buf.extend_from_slice(&tmp[..read]);
-            Ok(read)
-        }
-        Err(error)
-            if error.kind() == std::io::ErrorKind::TimedOut
-                || error.kind() == std::io::ErrorKind::WouldBlock =>
-        {
-            Err("Decision API timed out waiting for the model".into())
-        }
-        Err(error) => Err(format!("Decision API read failed: {error}")),
-    }
-}
-
-fn decode_chunked(
-    mut pending: Vec<u8>,
-    mut fill: impl FnMut(&mut Vec<u8>) -> Result<usize, String>,
-) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let line_end = loop {
-            if let Some(index) = find_subsequence(&pending, b"\r\n") {
-                break index;
-            }
-            if fill(&mut pending)? == 0 {
-                return Err("Decision API closed during a chunk".into());
-            }
-        };
-        let line = std::str::from_utf8(&pending[..line_end]).map_err(|_| "bad chunk header")?;
-        let size_hex = line.split(';').next().unwrap_or("").trim();
-        if size_hex.is_empty() {
-            return Err("bad chunk size".into());
-        }
-        let size = usize::from_str_radix(size_hex, 16).map_err(|_| "bad chunk size")?;
-        pending.drain(..line_end + 2);
-        if size == 0 {
-            return Ok(out);
-        }
-        if out.len().saturating_add(size) > MAX_HTTP_RESPONSE {
-            return Err("Decision API response is too large".into());
-        }
-        while pending.len() < size + 2 {
-            if fill(&mut pending)? == 0 {
-                return Err("Decision API closed during a chunk".into());
-            }
-        }
-        out.extend_from_slice(&pending[..size]);
-        if &pending[size..size + 2] != b"\r\n" {
-            return Err("bad chunk trailer".into());
-        }
-        pending.drain(..size + 2);
-    }
-}
-
-fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-fn http_status(headers: &str) -> Result<u16, String> {
-    let line = header_lines(headers).next().unwrap_or("");
-    let mut parts = line.split_whitespace();
-    let version = parts.next().unwrap_or("");
-    if !version.starts_with("HTTP/") {
-        return Err("Decision API returned a non-HTTP response".into());
-    }
-    parts
-        .next()
-        .unwrap_or("")
-        .parse()
-        .map_err(|_| "Decision API status was not a number".into())
-}
-
-fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
-    header_lines(headers).find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
-    })
-}
-
-fn header_lines(headers: &str) -> impl Iterator<Item = &str> {
-    headers.lines().map(|line| line.trim_end_matches('\r'))
-}
-
-fn decision_reply(body: &str) -> Result<String, String> {
-    decision_answer(body, "action")
-}
-
-fn decision_answer(body: &str, question: &str) -> Result<String, String> {
-    let value = parse_json(body)?;
-    let choice = value
-        .get("answers")
-        .and_then(|answers| answers.get(question))
-        .and_then(|action| action.get("choice"))
-        .ok_or(format!(
-            "Decision API response has no answers.{question}.choice"
-        ))?;
-    match choice {
-        Json::Null => Ok("null".to_owned()),
-        Json::String(text) => Ok(text.trim().to_owned()),
-        _ => Err("Decision API choice was not a string".into()),
-    }
-}
-
-fn api_message(body: &str) -> String {
-    if let Ok(value) = parse_json(body) {
-        if let Some(message) = detail_message(&value) {
-            return clip(&redact(&message));
-        }
-    }
-    clip(&redact(body))
-}
-
-fn detail_message(value: &Json) -> Option<String> {
-    let detail = value.get("detail").or_else(|| value.get("error"))?;
-    match detail {
-        Json::String(text) => Some(text.clone()),
-        Json::Object(_) => match detail.get("message")? {
-            Json::String(text) => Some(text.clone()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn clip(text: &str) -> String {
-    text.chars().take(1000).collect()
-}
-
-fn redact(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if text[index..].starts_with("sk-unsloth-") {
-            out.push_str("sk-unsloth-***");
-            index += "sk-unsloth-".len();
-            while index < bytes.len()
-                && !bytes[index].is_ascii_whitespace()
-                && bytes[index] != b'"'
-                && bytes[index] != b'\''
-            {
-                index += 1;
-            }
-            continue;
-        }
-        if let Some(length) = jwt_len(&text[index..]) {
-            out.push_str("***");
-            index += length;
-            continue;
-        }
-        let ch = text[index..].chars().next().unwrap();
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
-}
-
-fn jwt_len(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if bytes.len() < 20 || !text.starts_with("eyJ") {
-        return None;
-    }
-    let mut dots = 0;
-    let mut index = 0;
-    let mut segment = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
-            segment += 1;
-            index += 1;
-            continue;
-        }
-        if byte == b'.' && dots < 2 && segment > 0 {
-            dots += 1;
-            segment = 0;
-            index += 1;
-            continue;
-        }
-        break;
-    }
-    (dots == 2 && segment > 0).then_some(index)
-}
-
-enum Json {
-    Null,
-    Bool,
-    Number,
-    String(String),
-    Array,
-    Object(Vec<(String, Json)>),
-}
-
-impl Json {
-    fn get(&self, name: &str) -> Option<&Json> {
-        let Json::Object(fields) = self else {
-            return None;
-        };
-        fields
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value)
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::String(value) => Some(value),
-            _ => None,
-        }
-    }
-}
-
-fn parse_json(text: &str) -> Result<Json, String> {
-    let mut parser = Parser { text, at: 0 };
-    let value = parser.value(0)?;
-    parser.skip();
-    if parser.at != parser.text.len() {
-        return Err("trailing json".into());
-    }
-    Ok(value)
-}
-
-struct Parser<'a> {
-    text: &'a str,
-    at: usize,
-}
-
-impl<'a> Parser<'a> {
-    fn value(&mut self, depth: usize) -> Result<Json, String> {
-        if depth > 32 {
-            return Err("Decision API JSON is too deep".into());
-        }
-        self.skip();
-        match self.peek() {
-            Some('n') => self.literal("null", Json::Null),
-            Some('t') => self.literal("true", Json::Bool),
-            Some('f') => self.literal("false", Json::Bool),
-            Some('"') => Ok(Json::String(self.string()?)),
-            Some('[') => self.array(depth),
-            Some('{') => self.object(depth),
-            Some('-' | '0'..='9') => {
-                self.number()?;
-                Ok(Json::Number)
-            }
-            _ => Err("invalid json".into()),
-        }
-    }
-
-    fn literal(&mut self, text: &str, value: Json) -> Result<Json, String> {
-        if self.text[self.at..].starts_with(text) {
-            self.at += text.len();
-            Ok(value)
-        } else {
-            Err("invalid json".into())
-        }
-    }
-
-    fn array(&mut self, depth: usize) -> Result<Json, String> {
-        self.bump();
-        self.skip();
-        if self.peek() == Some(']') {
-            self.bump();
-            return Ok(Json::Array);
-        }
-        loop {
-            let _ = self.value(depth + 1)?;
-            self.skip();
-            match self.peek() {
-                Some(',') => self.bump(),
-                Some(']') => {
-                    self.bump();
-                    return Ok(Json::Array);
-                }
-                _ => return Err("invalid json".into()),
-            }
-        }
-    }
-
-    fn object(&mut self, depth: usize) -> Result<Json, String> {
-        self.bump();
-        let mut fields = Vec::new();
-        self.skip();
-        if self.peek() == Some('}') {
-            self.bump();
-            return Ok(Json::Object(fields));
-        }
-        loop {
-            self.skip();
-            if self.peek() != Some('"') {
-                return Err("invalid json".into());
-            }
-            let key = self.string()?;
-            self.skip();
-            if self.peek() != Some(':') {
-                return Err("invalid json".into());
-            }
-            self.bump();
-            fields.push((key, self.value(depth + 1)?));
-            self.skip();
-            match self.peek() {
-                Some(',') => self.bump(),
-                Some('}') => {
-                    self.bump();
-                    return Ok(Json::Object(fields));
-                }
-                _ => return Err("invalid json".into()),
-            }
-        }
-    }
-
-    fn string(&mut self) -> Result<String, String> {
-        self.bump();
-        let mut out = String::new();
-        while let Some(ch) = self.peek() {
-            self.bump();
-            match ch {
-                '"' => return Ok(out),
-                '\\' => {
-                    let escaped = self.peek().ok_or("truncated json")?;
-                    self.bump();
-                    match escaped {
-                        '"' | '\\' | '/' => out.push(escaped),
-                        'b' => out.push('\u{0008}'),
-                        'f' => out.push('\u{000c}'),
-                        'n' => out.push('\n'),
-                        'r' => out.push('\r'),
-                        't' => out.push('\t'),
-                        'u' => out.push(self.unicode_escape()?),
-                        _ => return Err("bad escape".into()),
-                    }
-                }
-                other => out.push(other),
-            }
-        }
-        Err("truncated json".into())
-    }
-
-    fn unicode_escape(&mut self) -> Result<char, String> {
-        let high = self.hex_quad()?;
-        let code = if (0xd800..=0xdbff).contains(&high) {
-            if !self.text[self.at..].starts_with("\\u") {
-                return Err("missing low surrogate".into());
-            }
-            self.at += 2;
-            let low = self.hex_quad()?;
-            if !(0xdc00..=0xdfff).contains(&low) {
-                return Err("invalid low surrogate".into());
-            }
-            0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)
-        } else {
-            high
-        };
-        char::from_u32(code).ok_or_else(|| "bad unicode escape".into())
-    }
-
-    fn hex_quad(&mut self) -> Result<u32, String> {
-        let digits = self
-            .text
-            .get(self.at..self.at + 4)
-            .ok_or("truncated unicode escape")?;
-        let code = u32::from_str_radix(digits, 16).map_err(|_| "bad unicode escape")?;
-        self.at += 4;
-        Ok(code)
-    }
-
-    fn number(&mut self) -> Result<(), String> {
-        if self.peek() == Some('-') {
-            self.bump();
-        }
-        let start = self.at;
-        while matches!(self.peek(), Some('0'..='9')) {
-            self.bump();
-        }
-        if self.at == start {
-            return Err("bad number".into());
-        }
-        if self.peek() == Some('.') {
-            self.bump();
-            let fraction = self.at;
-            while matches!(self.peek(), Some('0'..='9')) {
-                self.bump();
-            }
-            if self.at == fraction {
-                return Err("bad number".into());
-            }
-        }
-        if matches!(self.peek(), Some('e' | 'E')) {
-            self.bump();
-            if matches!(self.peek(), Some('+' | '-')) {
-                self.bump();
-            }
-            let exponent = self.at;
-            while matches!(self.peek(), Some('0'..='9')) {
-                self.bump();
-            }
-            if self.at == exponent {
-                return Err("bad number".into());
-            }
-        }
-        Ok(())
-    }
-
-    fn skip(&mut self) {
-        while matches!(self.peek(), Some(' ' | '\n' | '\r' | '\t')) {
-            self.bump();
-        }
-    }
-
-    fn peek(&self) -> Option<char> {
-        self.text[self.at..].chars().next()
-    }
-
-    fn bump(&mut self) {
-        if let Some(ch) = self.peek() {
-            self.at += ch.len_utf8();
-        }
-    }
-}
-
 pub(crate) fn parse_choice(text: &str, count: usize) -> Option<u16> {
     if count == 0 {
         return None;
@@ -1146,6 +383,14 @@ pub(crate) fn parse_choice(text: &str, count: usize) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use body::decision_body;
+    use json::{parse_json, Json};
+    use studio::{
+        api_message, decision_answer, decision_reply, decode_chunked, http_status,
+        parse_studio_http, redact,
+    };
+    const MAX_STATE_CHARS: usize = 200_000;
+    const MAX_QUESTION_CHARS: usize = 20_000;
 
     #[test]
     fn parses_the_last_bare_action_number() {
@@ -1241,19 +486,23 @@ mod tests {
     fn decision_body_refuses_an_empty_or_oversized_choice() {
         assert!(decision_body("kev-9b", "screen", &[])
             .unwrap_err()
+            .to_string()
             .contains("no legal actions"));
         let too_many = vec!["end turn".to_owned(); 256];
         assert!(decision_body("kev-9b", "screen", &too_many)
             .unwrap_err()
+            .to_string()
             .contains("255"));
         assert!(decision_body("kev-9b", "screen", &vec!["end turn".to_owned(); 255]).is_ok());
         let state = "y".repeat(MAX_STATE_CHARS + 1);
         assert!(decision_body("kev-9b", &state, &["end turn".into()])
             .unwrap_err()
+            .to_string()
             .contains("200000"));
         let huge = "x".repeat(MAX_QUESTION_CHARS);
         assert!(decision_body("kev-9b", "screen", &[huge])
             .unwrap_err()
+            .to_string()
             .contains("20000"));
     }
 
@@ -1331,8 +580,8 @@ mod tests {
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIn0.signature";
         assert!(!redact(jwt).contains("eyJ"));
         assert_eq!(
-            http_status("HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 2\r\n"),
-            Ok(422)
+            http_status("HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 2\r\n").unwrap(),
+            422
         );
         let chunks = b"4\r\nwiki\r\n5\r\npedia\r\n0\r\n\r\n".to_vec();
         assert_eq!(decode_chunked(chunks, |_| Ok(0)).unwrap(), b"wikipedia");

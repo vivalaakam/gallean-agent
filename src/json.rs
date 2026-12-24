@@ -1,6 +1,9 @@
 //! JSON object with the same fields as the binary frame. Key order does not matter.
 
+use core::option::Option::None;
+
 use crate::protocol::*;
+use uuid::Uuid;
 
 pub fn encode_response(command: u16) -> Vec<u8> {
     format!(r#"{{"version":{VERSION},"command":{command}}}"#).into_bytes()
@@ -38,9 +41,7 @@ pub struct ToolResult {
     pub nonce: Option<u64>,
     pub snapshot: Option<ActRequest>,
     pub report: Option<String>,
-    /// Playthrough id from the game save. Absent when the scenario has no id yet.
-    pub play_id: Option<String>,
-    /// Unit and item cards from `inspect`. Empty for every other tool.
+    pub play_id: Option<Uuid>,
     pub inspected: Vec<Inspected>,
 }
 
@@ -102,16 +103,16 @@ pub fn decode_tool_result(bytes: &[u8]) -> ProtocolResult<ToolResult> {
             .ok()
             .and_then(|v| v.as_str().ok())
             .map(str::to_owned),
-        play_id: optional_play_id(&result)?,
+        play_id: optional_play_id(result)?,
         inspected: {
-            let mut cards = decode_cards(&result, "units", "unit")?;
-            cards.extend(decode_cards(&result, "items", "item")?);
+            let mut cards = decode_cards(result, "units", "unit")?;
+            cards.extend(decode_cards(result, "items", "item")?);
             cards
         },
     })
 }
 
-fn optional_play_id(result: &Json) -> ProtocolResult<Option<String>> {
+fn optional_play_id(result: &Json) -> ProtocolResult<Option<Uuid>> {
     let Ok(value) = result.field("play_id") else {
         return Ok(None);
     };
@@ -121,26 +122,8 @@ fn optional_play_id(result: &Json) -> ProtocolResult<Option<String>> {
     Ok(parse_play_id(text))
 }
 
-pub(crate) fn parse_play_id(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    if bytes.len() != 36 {
-        return None;
-    }
-    for (index, byte) in bytes.iter().enumerate() {
-        let valid = match index {
-            8 | 13 | 18 | 23 => *byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        };
-        if !valid {
-            return None;
-        }
-    }
-    let id = text.to_ascii_lowercase();
-    if id == "00000000-0000-0000-0000-000000000000" {
-        None
-    } else {
-        Some(id)
-    }
+pub(crate) fn parse_play_id(text: &str) -> Option<Uuid> {
+    Uuid::parse_str(text).ok()
 }
 
 fn decode_cards(result: &Json, name: &str, kind: &str) -> ProtocolResult<Vec<Inspected>> {
@@ -1100,8 +1083,8 @@ mod tests {
         let response = br#"{"jsonrpc":"2.0","id":1,"result":{"status":"ready","play_id":"11111111-2222-3333-4444-555555555555"}}"#;
         let result = decode_tool_result(response).unwrap();
         assert_eq!(
-            result.play_id.as_deref(),
-            Some("11111111-2222-3333-4444-555555555555")
+            result.play_id,
+            Some(Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap())
         );
         let missing = br#"{"jsonrpc":"2.0","id":1,"result":{"status":"ready"}}"#;
         assert_eq!(decode_tool_result(missing).unwrap().play_id, None);

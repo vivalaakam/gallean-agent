@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::binary;
 use crate::json;
-use crate::policy;
+use crate::policy::{self, PolicyError};
 use crate::protocol::{fail, ActRequest, ProtocolError};
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -20,7 +20,7 @@ pub fn serve(listener: TcpListener) -> std::io::Result<()> {
 
 pub fn serve_with<F>(listener: TcpListener, choose: F) -> std::io::Result<()>
 where
-    F: Fn(&ActRequest) -> Result<u16, String> + Send + Sync + 'static,
+    F: Fn(&ActRequest) -> Result<u16, PolicyError> + Send + Sync + 'static,
 {
     let choose = Arc::new(choose);
     for stream in listener.incoming() {
@@ -41,7 +41,7 @@ pub fn handle_connection(stream: TcpStream) -> std::io::Result<()> {
 
 fn handle_with(
     mut stream: TcpStream,
-    choose: &dyn Fn(&ActRequest) -> Result<u16, String>,
+    choose: &dyn Fn(&ActRequest) -> Result<u16, PolicyError>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
@@ -86,7 +86,7 @@ fn handle_with(
         json::decode_request(&request.body)
     };
     let response = match decoded {
-        Ok(act) => match choose(&act).map_err(fail) {
+        Ok(act) => match choose(&act).map_err(|error| fail(error.to_string())) {
             Ok(index) => {
                 if binary_body {
                     (

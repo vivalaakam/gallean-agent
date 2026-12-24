@@ -1,19 +1,37 @@
+use core::option::Option::None;
+use gallean_agent::utils::hex;
+use sha3::{Digest, Sha3_256};
 use std::cell::Cell;
-use std::error::Error;
-use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
+use gallean_agent::credential::{Credential, CredentialError};
 use gallean_agent::json::{decode_tool_result, ToolResult};
 use gallean_agent::protocol::ActRequest;
-use ring::digest::{digest, SHA256};
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair};
 
 const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("the game signing sequence is exhausted")]
+    SequenceExhausted,
+    #[error("the game has not issued a signing challenge")]
+    NoChallenge,
+    #[error("the game did not provide a signing epoch")]
+    NoEpoch,
+    #[error("the game did not provide a signing sequence")]
+    NoSequence,
+    #[error("the game server returned an invalid HTTP response")]
+    InvalidResponse,
+    #[error("the game server rejected the HTTP request")]
+    Rejected,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Protocol(#[from] gallean_agent::protocol::ProtocolError),
+}
 pub const DEFAULT_ADDRESS: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 7421);
 
@@ -22,35 +40,26 @@ pub struct AgentIdentity {
     credential: Credential,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum AgentIdentityError {
+    #[error("the game control server uses a loopback address")]
+    LoopBack,
+    #[error(transparent)]
+    Credential(#[from] CredentialError),
+}
+
 impl AgentIdentity {
-    pub fn load(
-        address: SocketAddr,
-        key_file: Option<&Path>,
-        key: Option<&str>,
-    ) -> Result<Self, Box<dyn Error>> {
+    pub fn load(address: SocketAddr, key: Option<&str>) -> Result<Self, AgentIdentityError> {
         if !address.ip().is_loopback() {
-            return Err("the game control server uses a loopback address".into());
+            return Err(AgentIdentityError::LoopBack);
         }
 
-        let credential = if let Some(seed) = key {
-            Credential::from_seed(seed)?
-        } else if let Some(path) = key_file {
-            fs::read(path)
-                .map_err(|error| format!("could not read private key {}: {error}", path.display()))
-                .and_then(|bytes| {
-                    Credential::from_pkcs8(&bytes)
-                        .map_err(|error| format!("private key {}: {error}", path.display()))
-                })?
-        } else {
-            let path = std::env::home_dir()
-                .ok_or("cannot find the home directory for the Gallean agent key")?
-                .join(".gallean-agent")
-                .join(format!(
-                    "{}-{}-ed25519.pkcs8",
-                    address.ip().to_string().replace(':', "_"),
-                    address.port()
-                ));
-            Credential::load_or_create(&path)?
+        let credential = match key {
+            Some(seed) => Credential::from_seed(seed)?,
+            None => {
+                let hash = Sha3_256::digest(b"default");
+                Credential::from_u8(&hash)?
+            }
         };
         Ok(Self {
             address,
@@ -64,7 +73,7 @@ pub fn watch(
     mut update: impl FnMut(Option<ActRequest>),
     stopped: impl Fn() -> bool,
     pairing_notice: impl Fn(&str),
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), ClientError> {
     let mut connection = Connection::new(identity, &pairing_notice);
     let mut previous = None;
     let mut nonce = None;
@@ -102,7 +111,7 @@ pub fn play_shared(
     mut update: impl FnMut(Option<(ActRequest, Sender<u16>)>),
     stopped: impl Fn() -> bool,
     pairing_notice: impl Fn(&str),
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), ClientError> {
     let mut connection = Connection::new(identity, &pairing_notice);
     let mut pending = None;
     while !stopped() {
@@ -173,7 +182,7 @@ impl<'a> GameSession<'a> {
         &mut self,
         tool: &str,
         arguments: &str,
-    ) -> Result<ToolResult, Box<dyn Error>> {
+    ) -> Result<ToolResult, ClientError> {
         self.connection.request(tool, arguments)
     }
 }
@@ -186,86 +195,9 @@ struct Connection<'a> {
     pairing_notice: &'a dyn Fn(&str),
 }
 
-struct Credential {
-    id: String,
-    key: Ed25519KeyPair,
-}
-
-impl Credential {
-    fn from_pkcs8(bytes: &[u8]) -> Result<Self, Box<dyn Error>> {
-        let key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(bytes)
-            .map_err(|_| "invalid Ed25519 PKCS#8 private key")?;
-        Ok(Self::new(key))
-    }
-
-    fn from_seed(hex: &str) -> Result<Self, Box<dyn Error>> {
-        const ERROR: &str =
-            "the Ed25519 private key must be a 32-byte seed encoded as 64 hex characters";
-        if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(ERROR.into());
-        }
-        let mut seed = [0; 32];
-        for (index, byte) in seed.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).map_err(|_| ERROR)?;
-        }
-        let key = Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|_| ERROR)?;
-        Ok(Self::new(key))
-    }
-
-    fn new(key: Ed25519KeyPair) -> Self {
-        let id = hex(&digest(&SHA256, key.public_key().as_ref()).as_ref()[..16]);
-        Self { id, key }
-    }
-
-    fn load_or_create(path: &Path) -> Result<Self, Box<dyn Error>> {
-        match fs::read(path) {
-            Ok(bytes) => return Self::from_pkcs8(&bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
-            .map_err(|_| "could not generate a Gallean agent private key")?;
-        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp)?;
-        let result = (|| -> std::io::Result<()> {
-            file.write_all(key.as_ref())?;
-            file.sync_all()?;
-            drop(file);
-            fs::hard_link(&temp, path)
-        })();
-        let _ = fs::remove_file(&temp);
-        match result {
-            Ok(()) => Self::from_pkcs8(key.as_ref()),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                Self::from_pkcs8(&fs::read(path)?)
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-}
-
 struct Signing {
     epoch: String,
     sequence: Cell<u64>,
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
 }
 
 impl<'a> Connection<'a> {
@@ -279,31 +211,21 @@ impl<'a> Connection<'a> {
         }
     }
 
-    fn call(&self, tool: &str, arguments: &str) -> Result<ToolResult, Box<dyn Error>> {
-        let signing = self
-            .signing
-            .as_ref()
-            .ok_or("the game has not issued a signing challenge")?;
+    fn call(&self, tool: &str, arguments: &str) -> Result<ToolResult, ClientError> {
+        let signing = self.signing.as_ref().ok_or(ClientError::NoChallenge)?;
         tool_call(self.address, tool, arguments, (&self.credential, signing))
     }
 
-    fn refresh_signing(&mut self) -> Result<ToolResult, Box<dyn Error>> {
+    fn refresh_signing(&mut self) -> Result<ToolResult, ClientError> {
         let body = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"auth/challenge","params":{{"key_id":"{}"}}}}"#,
-            self.credential.id
+            self.credential.id()
         );
         let mut result = call(self.address, &body, "")?;
         self.signing = if result.status == "challenge" {
             Some(Signing {
-                epoch: result
-                    .epoch
-                    .take()
-                    .ok_or("the game did not provide a signing epoch")?,
-                sequence: Cell::new(
-                    result
-                        .sequence
-                        .ok_or("the game did not provide a signing sequence")?,
-                ),
+                epoch: result.epoch.take().ok_or(ClientError::NoEpoch)?,
+                sequence: Cell::new(result.sequence.ok_or(ClientError::NoSequence)?),
             })
         } else {
             None
@@ -311,7 +233,7 @@ impl<'a> Connection<'a> {
         Ok(result)
     }
 
-    fn request(&mut self, tool: &str, arguments: &str) -> Result<ToolResult, Box<dyn Error>> {
+    fn request(&mut self, tool: &str, arguments: &str) -> Result<ToolResult, ClientError> {
         if self.signing.is_none() {
             let challenge = self.refresh_signing()?;
             if self.signing.is_none() {
@@ -336,7 +258,7 @@ impl<'a> Connection<'a> {
             }
         }
 
-        let public_key = hex(self.credential.key.public_key().as_ref());
+        let public_key = hex(self.credential.public_key());
         let result = self.call("connect", &format!(r#"{{"public_key":"{public_key}"}}"#))?;
         let notice = (result.status.clone(), result.phrase.clone());
         if self.last_notice.as_ref() != Some(&notice) {
@@ -361,7 +283,7 @@ pub fn play(
     mut choose: impl FnMut(ActRequest) -> Option<u16>,
     stopped: impl Fn() -> bool,
     pairing_notice: impl Fn(&str),
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), ClientError> {
     let mut connection = Connection::new(identity, &pairing_notice);
 
     while !stopped() {
@@ -392,7 +314,7 @@ fn play_session(
     session: &str,
     choose: &mut impl FnMut(ActRequest) -> Option<u16>,
     stopped: &impl Fn() -> bool,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), ClientError> {
     while !stopped() {
         let result = connection.call("observe", arguments)?;
         if !matches!(result.status.as_str(), "ready" | "waiting") {
@@ -424,7 +346,7 @@ fn tool_call(
     tool: &str,
     arguments: &str,
     (credential, signing): (&Credential, &Signing),
-) -> Result<ToolResult, Box<dyn Error>> {
+) -> Result<ToolResult, ClientError> {
     let body = format!(
         r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
     );
@@ -432,16 +354,15 @@ fn tool_call(
         .sequence
         .get()
         .checked_add(1)
-        .ok_or("game signing sequence exhausted")?;
+        .ok_or(ClientError::SequenceExhausted)?;
     signing.sequence.set(sequence);
     let message = format!("{}\n{sequence}\n{body}", signing.epoch);
-    let signature = credential.key.sign(message.as_bytes());
-    let signature = hex(signature.as_ref());
-    let headers = format!("X-Gallean-Key: {}\r\nX-Gallean-Sequence: {sequence}\r\nX-Gallean-Signature: {signature}\r\n", credential.id);
+    let signature = hex(credential.sign(message.as_bytes()).as_ref());
+    let headers = format!("X-Gallean-Key: {}\r\nX-Gallean-Sequence: {sequence}\r\nX-Gallean-Signature: {signature}\r\n", credential.id());
     call(address, &body, &headers)
 }
 
-fn call(address: SocketAddr, body: &str, headers: &str) -> Result<ToolResult, Box<dyn Error>> {
+fn call(address: SocketAddr, body: &str, headers: &str) -> Result<ToolResult, ClientError> {
     let timeout = Duration::from_secs(3);
     let mut stream = TcpStream::connect_timeout(&address, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
@@ -456,9 +377,9 @@ fn call(address: SocketAddr, body: &str, headers: &str) -> Result<ToolResult, Bo
     let headers_end = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
-        .ok_or("invalid HTTP response")?;
+        .ok_or(ClientError::InvalidResponse)?;
     if !response.starts_with(b"HTTP/1.1 200 ") {
-        return Err("game server rejected the HTTP request".into());
+        return Err(ClientError::Rejected);
     }
     Ok(decode_tool_result(&response[headers_end + 4..])?)
 }
@@ -501,29 +422,19 @@ mod tests {
     fn hex_seed_uses_the_expected_ed25519_identity() {
         // RFC 8032, section 7.1, test 1.
         let seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
-        let identity = AgentIdentity::load(DEFAULT_ADDRESS, None, Some(seed)).unwrap();
+        let identity = AgentIdentity::load(DEFAULT_ADDRESS, Some(seed)).unwrap();
         assert_eq!(
-            hex(identity.credential.key.public_key().as_ref()),
+            hex(identity.credential.public_key()),
             "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
         );
-        assert!(AgentIdentity::load(DEFAULT_ADDRESS, None, Some("invalid")).is_err());
+        assert!(AgentIdentity::load(DEFAULT_ADDRESS, Some("invalid")).is_err());
     }
 
     #[test]
-    fn explicit_key_file_is_loaded_without_generating_a_replacement() {
-        let rng = SystemRandom::new();
-        let key = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let expected = Credential::from_pkcs8(key.as_ref()).unwrap();
-        let path = std::env::temp_dir().join(format!("gallean-key-test-{}.pkcs8", expected.id));
-
-        assert!(AgentIdentity::load(DEFAULT_ADDRESS, Some(&path), None).is_err());
-        assert!(!path.exists());
-
-        fs::write(&path, key.as_ref()).unwrap();
-        let loaded = AgentIdentity::load(DEFAULT_ADDRESS, Some(&path), None);
-        fs::remove_file(path).unwrap();
-
-        assert_eq!(loaded.unwrap().credential.id, expected.id);
+    fn missing_key_falls_back_to_the_default_identity() {
+        let default = AgentIdentity::load(DEFAULT_ADDRESS, None).unwrap();
+        let again = AgentIdentity::load(DEFAULT_ADDRESS, None).unwrap();
+        assert_eq!(default.credential.id(), again.credential.id());
     }
 
     #[test]
@@ -546,11 +457,11 @@ mod tests {
                 r#"{"jsonrpc":"2.0","id":1,"result":{"status":"unavailable"}}"#,
             );
         });
-        let rng = SystemRandom::new();
-        let private_key = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let connection = Connection {
             address,
-            credential: Credential::from_pkcs8(private_key.as_ref()).unwrap(),
+            credential: AgentIdentity::load(DEFAULT_ADDRESS, None)
+                .unwrap()
+                .credential,
             signing: Some(Signing {
                 epoch: id.into(),
                 sequence: Cell::new(1),

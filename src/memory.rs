@@ -1,9 +1,14 @@
-//! One SQLite file of decisions for every Gallean playthrough.
-//! The game owns the play id and stores it in the save. This file owns the turns.
-
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
+
+#[derive(Debug, thiserror::Error)]
+pub enum MemoryError {
+    #[error("could not open the memory database: {0}")]
+    Open(#[from] rusqlite::Error),
+    #[error("could not create the memory directory: {0}")]
+    Directory(#[from] std::io::Error),
+}
 
 pub struct SessionMemory {
     connection: Connection,
@@ -16,7 +21,7 @@ pub struct TurnNote {
 }
 
 impl SessionMemory {
-    pub fn open_default() -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn open_default() -> Result<Self, MemoryError> {
         let path = default_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
