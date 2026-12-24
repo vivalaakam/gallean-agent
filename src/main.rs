@@ -1,4 +1,5 @@
 mod client;
+mod decision;
 mod sixel;
 mod tui;
 
@@ -54,15 +55,24 @@ enum Mode {
         #[arg(value_name = "IP:PORT")]
         address: Option<SocketAddr>,
     },
+    /// Ask a local decision model for the next command after the prompt is approved in Gallean.
+    Decision {
+        /// Loopback address of the game server.
+        #[arg(value_name = "IP:PORT")]
+        address: Option<SocketAddr>,
+        /// Decision API model id. `jaredpalmer/kev-9b` is sent as `kev-9b`.
+        #[arg(long, default_value = "jaredpalmer/kev-9b")]
+        model: String,
+    },
 }
 
 impl Cli {
     fn address(&self) -> SocketAddr {
-        let tui_address = match self.mode {
-            Some(Mode::Tui { address }) => address,
+        let mode_address = match &self.mode {
+            Some(Mode::Tui { address } | Mode::Decision { address, .. }) => *address,
             None => None,
         };
-        tui_address
+        mode_address
             .or(self.address)
             .unwrap_or(client::DEFAULT_ADDRESS)
     }
@@ -80,6 +90,17 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let autoplay = cli.autoplay;
     let identity =
         client::AgentIdentity::load(address, cli.key_file.as_deref(), cli.key.as_deref())?;
+
+    if let Some(Mode::Decision { model, .. }) = &cli.mode {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .init();
+        tracing::info!(%address, %model, "connecting to the game");
+        return decision::run(identity, model, show_pairing_notice);
+    }
 
     if matches!(cli.mode, Some(Mode::Tui { .. })) {
         tui::run(identity, autoplay, cli.map)
@@ -137,6 +158,15 @@ mod tests {
             vec![
                 "agent",
                 "tui",
+                "--key-file",
+                "known.pkcs8",
+                "127.0.0.1:8000",
+            ],
+            vec![
+                "agent",
+                "decision",
+                "--model",
+                "jaredpalmer/kev-9b",
                 "--key-file",
                 "known.pkcs8",
                 "127.0.0.1:8000",

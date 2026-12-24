@@ -347,6 +347,10 @@ mod tests {
             hotseat_turn: None,
             reward: None,
             dialog: None,
+            income: None,
+            objective: None,
+            journal: JournalView::empty(),
+            goals: vec![],
             battle_units: vec![],
             commands,
         }
@@ -598,6 +602,10 @@ mod tests {
             hotseat_turn: None,
             reward: None,
             dialog: None,
+            income: None,
+            objective: None,
+            journal: JournalView::empty(),
+            goals: vec![],
             battle_units: vec![
                 BattleUnitView {
                     id: 1,

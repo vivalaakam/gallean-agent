@@ -67,17 +67,28 @@ pub fn watch(
 ) -> Result<(), Box<dyn Error>> {
     let mut connection = Connection::new(identity, &pairing_notice);
     let mut previous = None;
+    let mut nonce = None;
     while !stopped() {
-        let snapshot = match connection.request("observe", "{}") {
-            Ok(result) => result.snapshot,
-            Err(error) => {
-                tracing::debug!(%error, "waiting for the game server");
-                None
+        let result = connection.request("observe", &observe_arguments(false, nonce));
+        let unchanged = result
+            .as_ref()
+            .is_ok_and(|result| observation_unchanged(result, nonce));
+        if !unchanged {
+            let snapshot = match result {
+                Ok(result) => {
+                    nonce = result.nonce.filter(|_| result.snapshot.is_some());
+                    result.snapshot
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "waiting for the game server");
+                    nonce = None;
+                    None
+                }
+            };
+            if snapshot != previous {
+                previous = snapshot.clone();
+                update(snapshot);
             }
-        };
-        if snapshot != previous {
-            previous = snapshot.clone();
-            update(snapshot);
         }
         if !stopped() {
             std::thread::sleep(Duration::from_millis(350));
@@ -95,21 +106,24 @@ pub fn play_shared(
     let mut connection = Connection::new(identity, &pairing_notice);
     let mut pending = None;
     while !stopped() {
-        let next = connection
-            .request("observe", "{}")
-            .ok()
-            .and_then(|result| result.nonce.zip(result.snapshot));
-
-        match next {
-            Some((id, snapshot))
-                if pending.as_ref().is_none_or(|(previous, _)| *previous != id) =>
-            {
-                let (reply, selection) = mpsc::channel();
-                pending = Some((id, selection));
-                update(Some((snapshot, reply)));
+        let nonce = pending.as_ref().map(|(id, _)| *id);
+        let result = connection.request("observe", &observe_arguments(true, nonce));
+        if !result
+            .as_ref()
+            .is_ok_and(|result| observation_unchanged(result, nonce))
+        {
+            let next = result
+                .ok()
+                .and_then(|result| result.nonce.zip(result.snapshot));
+            match next {
+                Some((id, snapshot)) if nonce != Some(id) => {
+                    let (reply, selection) = mpsc::channel();
+                    pending = Some((id, selection));
+                    update(Some((snapshot, reply)));
+                }
+                None if pending.take().is_some() => update(None),
+                _ => {}
             }
-            None if pending.take().is_some() => update(None),
-            _ => {}
         }
 
         if let Some((id, selection)) = &pending {
@@ -128,6 +142,40 @@ pub fn play_shared(
         }
     }
     Ok(())
+}
+
+pub(crate) fn observe_arguments(quick_actions: bool, nonce: Option<u64>) -> String {
+    match nonce {
+        Some(nonce) => format!(r#"{{"quick_actions":{quick_actions},"if_nonce":"{nonce}"}}"#),
+        None => format!(r#"{{"quick_actions":{quick_actions}}}"#),
+    }
+}
+
+fn observation_unchanged(result: &ToolResult, nonce: Option<u64>) -> bool {
+    nonce.is_some()
+        && result.nonce == nonce
+        && result.status == "unchanged"
+        && result.snapshot.is_none()
+}
+
+pub(crate) struct GameSession<'a> {
+    connection: Connection<'a>,
+}
+
+impl<'a> GameSession<'a> {
+    pub(crate) fn new(identity: AgentIdentity, pairing_notice: &'a dyn Fn(&str)) -> Self {
+        Self {
+            connection: Connection::new(identity, pairing_notice),
+        }
+    }
+
+    pub(crate) fn request(
+        &mut self,
+        tool: &str,
+        arguments: &str,
+    ) -> Result<ToolResult, Box<dyn Error>> {
+        self.connection.request(tool, arguments)
+    }
 }
 
 struct Connection<'a> {

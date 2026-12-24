@@ -27,6 +27,12 @@ pub struct ActRequest {
     pub hotseat_turn: Option<HotseatTurnView>,
     pub reward: Option<String>,
     pub dialog: Option<DialogView>,
+    pub income: Option<TurnIncomeView>,
+    /// Current quest objective, as the journal sidebar shows it.
+    pub objective: Option<String>,
+    pub journal: JournalView,
+    /// Map objective markers the player can see.
+    pub goals: Vec<MapGoalView>,
     pub battle_units: Vec<BattleUnitView>,
     pub commands: Vec<Command>,
 }
@@ -64,6 +70,9 @@ pub struct UnitView {
     pub hp: i32,
     pub max_hp: i32,
     pub level: i32,
+    /// Own formation slot. Absent for enemy world units.
+    pub line: Option<u8>,
+    pub flank: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +94,46 @@ pub struct BuildingView {
     pub name: String,
     pub cost: String,
     pub acquired: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalView {
+    pub title: String,
+    pub briefing: String,
+    pub entries: Vec<JournalEntry>,
+}
+
+impl JournalView {
+    pub fn empty() -> Self {
+        Self {
+            title: String::new(),
+            briefing: String::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.title.is_empty() && self.briefing.is_empty() && self.entries.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEntry {
+    pub turn: i32,
+    pub speaker: String,
+    pub emote: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapGoalView {
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +210,17 @@ pub struct DialogView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnIncomeView {
+    pub turn: i32,
+    pub gold: i32,
+    pub death_mana: i32,
+    pub rune_mana: i32,
+    pub life_mana: i32,
+    pub infernal_mana: i32,
+    pub grove_mana: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BattleUnitView {
     pub id: i32,
     pub side: Side,
@@ -207,6 +267,8 @@ impl std::fmt::Display for UnitGroup {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     EndTurn,
+    QuickSave,
+    QuickLoad,
     MoveStack {
         stack: String,
         x: i32,
@@ -261,6 +323,79 @@ pub enum Command {
         x: i32,
         y: i32,
     },
+    ResearchSpell {
+        spell: String,
+        title: String,
+        description: String,
+        cost: String,
+    },
+    CastSpell {
+        spell: String,
+        title: String,
+        description: String,
+        cost: String,
+        x: Option<i32>,
+        y: Option<i32>,
+        affects: String,
+    },
+    HireUnit {
+        city: String,
+        unit: String,
+        title: String,
+        cost: String,
+        line: u8,
+        flank: u8,
+    },
+    PlaceUnit {
+        unit: String,
+        title: String,
+        group: UnitGroup,
+        line: u8,
+        flank: u8,
+    },
+    TransferUnit {
+        unit: String,
+        title: String,
+        source: UnitGroup,
+        target: UnitGroup,
+        line: u8,
+        flank: u8,
+    },
+    HireMercenary {
+        stack: String,
+        site: String,
+        site_title: String,
+        unit: String,
+        title: String,
+        level: i32,
+        cost: String,
+        line: u8,
+        flank: u8,
+    },
+    HireLeader {
+        city: String,
+        leader: String,
+        title: String,
+        description: String,
+        cost: String,
+    },
+    UpgradeCity {
+        city: String,
+        title: String,
+        level: i32,
+        cost: String,
+    },
+    PlantRod {
+        stack: String,
+        x: i32,
+        y: i32,
+        cost: String,
+    },
+    RemoveRod {
+        stack: String,
+        x: i32,
+        y: i32,
+    },
     Defend {
         unit: i32,
     },
@@ -290,6 +425,8 @@ impl std::fmt::Display for Command {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Command::EndTurn => formatter.write_str("end turn"),
+            Command::QuickSave => formatter.write_str("quicksave"),
+            Command::QuickLoad => formatter.write_str("quickload"),
             Command::MoveStack { stack, x, y } => write!(formatter, "move {stack} to {x},{y}"),
             Command::ExitStack { stack } => write!(formatter, "exit {stack}"),
             Command::HealUnit { unit, group } => write!(formatter, "heal {unit} in {group}"),
@@ -339,6 +476,122 @@ impl std::fmt::Display for Command {
                     write!(formatter, "visit {title} ({site}) at {x},{y} with {stack}")
                 }
             }
+            Command::ResearchSpell {
+                spell, title, cost, ..
+            } => {
+                if cost.is_empty() {
+                    write!(formatter, "research {title} ({spell})")
+                } else {
+                    write!(formatter, "research {title} for {cost} ({spell})")
+                }
+            }
+            Command::CastSpell {
+                spell,
+                title,
+                x,
+                y,
+                affects,
+                ..
+            } => match (x, y) {
+                (Some(x), Some(y)) if !affects.is_empty() => {
+                    write!(formatter, "cast {title} ({spell}) at {x},{y} ({affects})")
+                }
+                (Some(x), Some(y)) => write!(formatter, "cast {title} ({spell}) at {x},{y}"),
+                _ => write!(formatter, "cast {title} ({spell})"),
+            },
+            Command::HireUnit {
+                city,
+                unit,
+                title,
+                cost,
+                line,
+                flank,
+            } => write!(
+                formatter,
+                "hire {title} ({unit}) into city {city} at {} for {cost}",
+                formation_slot(i32::from(*line), i32::from(*flank))
+            ),
+            Command::PlaceUnit {
+                unit,
+                title,
+                group,
+                line,
+                flank,
+            } => write!(
+                formatter,
+                "place {title} ({unit}) in {group} at {}",
+                formation_slot(i32::from(*line), i32::from(*flank))
+            ),
+            Command::TransferUnit {
+                unit,
+                title,
+                source,
+                target,
+                line,
+                flank,
+            } => write!(
+                formatter,
+                "transfer {title} ({unit}) from {source} to {target} at {}",
+                formation_slot(i32::from(*line), i32::from(*flank))
+            ),
+            Command::HireMercenary {
+                stack,
+                site,
+                site_title,
+                unit,
+                title,
+                level,
+                cost,
+                line,
+                flank,
+            } => {
+                let place = formation_slot(i32::from(*line), i32::from(*flank));
+                if site_title.is_empty() {
+                    write!(
+                        formatter,
+                        "hire {title} ({unit}) level {level} into stack {stack} at {place} for {cost} ({site})"
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        "hire {title} ({unit}) level {level} into stack {stack} at {place} for {cost} ({site_title})"
+                    )
+                }
+            }
+            Command::HireLeader {
+                city,
+                leader,
+                title,
+                description,
+                cost,
+            } => {
+                if description.is_empty() {
+                    write!(
+                        formatter,
+                        "hire leader {title} ({leader}) at the entrance of city {city} for {cost}"
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        "hire leader {title} ({leader}) at the entrance of city {city} for {cost}: {description}"
+                    )
+                }
+            }
+            Command::UpgradeCity {
+                city,
+                title,
+                level,
+                cost,
+            } => write!(
+                formatter,
+                "upgrade city {title} ({city}) to level {level} for {cost}"
+            ),
+            Command::PlantRod { stack, x, y, cost } => {
+                write!(formatter, "plant rod with {stack} at {x},{y} for {cost}")
+            }
+            Command::RemoveRod { stack, x, y } => {
+                write!(formatter, "remove rod with {stack} at {x},{y}")
+            }
             Command::Defend { unit } => write!(formatter, "defend {unit}"),
             Command::Wait { unit } => write!(formatter, "wait {unit}"),
             Command::Skip { unit } => write!(formatter, "skip {unit}"),
@@ -357,8 +610,27 @@ impl std::fmt::Display for Command {
     }
 }
 
-pub const VERSION: u16 = 10;
-pub const MAX_STRING: usize = 1024;
+pub const VERSION: u16 = 15;
+
+pub fn formation_slot(line: i32, flank: i32) -> String {
+    let row = match line {
+        0 => Some("front"),
+        1 => Some("back"),
+        _ => None,
+    };
+    let column = match flank {
+        0 => Some("bottom"),
+        1 => Some("center"),
+        2 => Some("top"),
+        _ => None,
+    };
+    match (row, column) {
+        (Some(row), Some(column)) => format!("{row} {column}"),
+        _ => format!("{line},{flank}"),
+    }
+}
+
+pub const MAX_STRING: usize = 16_384;
 pub const MAX_COMMANDS: usize = 65_535;
 
 #[derive(Debug)]
@@ -403,6 +675,69 @@ mod tests {
             "attack 8 -> 2"
         );
         assert_eq!(Command::Confirm.to_string(), "confirm");
+        assert_eq!(
+            Command::HireUnit {
+                city: "c".into(),
+                unit: "soldier".into(),
+                title: "Soldier".into(),
+                cost: "100 gold".into(),
+                line: 1,
+                flank: 0,
+            }
+            .to_string(),
+            "hire Soldier (soldier) into city c at back bottom for 100 gold"
+        );
+        assert_eq!(
+            Command::PlaceUnit {
+                unit: "u".into(),
+                title: "Soldier".into(),
+                group: UnitGroup::Stack("s".into()),
+                line: 0,
+                flank: 2,
+            }
+            .to_string(),
+            "place Soldier (u) in stack s at front top"
+        );
+        assert_eq!(
+            Command::HireLeader {
+                city: "c".into(),
+                leader: "warrior".into(),
+                title: "Warrior".into(),
+                description: "Leads the army.".into(),
+                cost: "200 gold".into(),
+            }
+            .to_string(),
+            "hire leader Warrior (warrior) at the entrance of city c for 200 gold: Leads the army."
+        );
+        assert_eq!(
+            Command::UpgradeCity {
+                city: "c".into(),
+                title: "Town".into(),
+                level: 2,
+                cost: "150 gold".into(),
+            }
+            .to_string(),
+            "upgrade city Town (c) to level 2 for 150 gold"
+        );
+        assert_eq!(
+            Command::PlantRod {
+                stack: "s".into(),
+                x: 4,
+                y: 5,
+                cost: "150 gold".into(),
+            }
+            .to_string(),
+            "plant rod with s at 4,5 for 150 gold"
+        );
+        assert_eq!(
+            Command::RemoveRod {
+                stack: "s".into(),
+                x: 4,
+                y: 6,
+            }
+            .to_string(),
+            "remove rod with s at 4,6"
+        );
         assert_eq!(Phase::Battle.to_string(), "battle");
     }
 }

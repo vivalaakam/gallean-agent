@@ -33,6 +33,18 @@ const OPEN_LEADER_UPGRADE: u8 = 17;
 const CONTINUE_HOTSEAT_TURN: u8 = 18;
 const PICK_UP_BAG: u8 = 19;
 const VISIT_SITE: u8 = 20;
+const RESEARCH_SPELL: u8 = 21;
+const CAST_SPELL: u8 = 22;
+const QUICK_SAVE: u8 = 23;
+const QUICK_LOAD: u8 = 24;
+const HIRE_UNIT: u8 = 25;
+const PLACE_UNIT: u8 = 26;
+const TRANSFER_UNIT: u8 = 27;
+const HIRE_MERCENARY: u8 = 28;
+const HIRE_LEADER: u8 = 29;
+const UPGRADE_CITY: u8 = 30;
+const PLANT_ROD: u8 = 31;
+const REMOVE_ROD: u8 = 32;
 
 pub fn encode_request(request: &ActRequest) -> ProtocolResult<Vec<u8>> {
     if request.commands.len() > MAX_COMMANDS {
@@ -122,6 +134,10 @@ pub fn encode_request(request: &ActRequest) -> ProtocolResult<Vec<u8>> {
     write_hotseat_turn(&mut out, request.hotseat_turn.as_ref())?;
     write_reward(&mut out, request.reward.as_deref())?;
     write_dialog(&mut out, request.dialog.as_ref())?;
+    write_income(&mut out, request.income.as_ref())?;
+    write_objective(&mut out, request.objective.as_deref())?;
+    write_journal(&mut out, &request.journal)?;
+    write_goals(&mut out, &request.goals)?;
     write_count(&mut out, request.battle_units.len())?;
     for unit in &request.battle_units {
         write_i32(&mut out, unit.id);
@@ -272,6 +288,10 @@ pub fn decode_request(bytes: &[u8]) -> ProtocolResult<ActRequest> {
     let hotseat_turn = read_hotseat_turn(&mut cursor)?;
     let reward = read_reward(&mut cursor)?;
     let dialog = read_dialog(&mut cursor)?;
+    let income = read_income(&mut cursor)?;
+    let objective = read_objective(&mut cursor)?;
+    let journal = read_journal(&mut cursor)?;
+    let goals = read_goals(&mut cursor)?;
     let battle_count = cursor.u16()? as usize;
     let mut battle_units = Vec::with_capacity(battle_count);
     for _ in 0..battle_count {
@@ -325,6 +345,10 @@ pub fn decode_request(bytes: &[u8]) -> ProtocolResult<ActRequest> {
         hotseat_turn,
         reward,
         dialog,
+        income,
+        objective,
+        journal,
+        goals,
         battle_units,
         commands,
     })
@@ -354,6 +378,8 @@ pub fn decode_response(bytes: &[u8]) -> ProtocolResult<u16> {
 fn write_command(out: &mut Vec<u8>, command: &Command) -> ProtocolResult<()> {
     match command {
         Command::EndTurn => out.push(END_TURN),
+        Command::QuickSave => out.push(QUICK_SAVE),
+        Command::QuickLoad => out.push(QUICK_LOAD),
         Command::MoveStack { stack, x, y } => {
             out.push(MOVE_STACK);
             write_string(out, stack)?;
@@ -467,6 +493,149 @@ fn write_command(out: &mut Vec<u8>, command: &Command) -> ProtocolResult<()> {
             write_i32(out, *x);
             write_i32(out, *y);
         }
+        Command::ResearchSpell {
+            spell,
+            title,
+            description,
+            cost,
+        } => {
+            out.push(RESEARCH_SPELL);
+            write_string(out, spell)?;
+            write_string(out, title)?;
+            write_string(out, description)?;
+            write_string(out, cost)?;
+        }
+        Command::CastSpell {
+            spell,
+            title,
+            description,
+            cost,
+            x,
+            y,
+            affects,
+        } => {
+            out.push(CAST_SPELL);
+            write_string(out, spell)?;
+            write_string(out, title)?;
+            write_string(out, description)?;
+            write_string(out, cost)?;
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    out.push(1);
+                    write_i32(out, *x);
+                    write_i32(out, *y);
+                }
+                _ => out.push(0),
+            }
+            write_string(out, affects)?;
+        }
+        Command::HireUnit {
+            city,
+            unit,
+            title,
+            cost,
+            line,
+            flank,
+        } => {
+            out.push(HIRE_UNIT);
+            write_string(out, city)?;
+            write_string(out, unit)?;
+            write_string(out, title)?;
+            write_string(out, cost)?;
+            out.push(*line);
+            out.push(*flank);
+        }
+        Command::PlaceUnit {
+            unit,
+            title,
+            group,
+            line,
+            flank,
+        } => {
+            out.push(PLACE_UNIT);
+            write_string(out, unit)?;
+            write_string(out, title)?;
+            write_group(out, group)?;
+            out.push(*line);
+            out.push(*flank);
+        }
+        Command::TransferUnit {
+            unit,
+            title,
+            source,
+            target,
+            line,
+            flank,
+        } => {
+            out.push(TRANSFER_UNIT);
+            write_string(out, unit)?;
+            write_string(out, title)?;
+            write_group(out, source)?;
+            write_group(out, target)?;
+            out.push(*line);
+            out.push(*flank);
+        }
+        Command::HireMercenary {
+            stack,
+            site,
+            site_title,
+            unit,
+            title,
+            level,
+            cost,
+            line,
+            flank,
+        } => {
+            out.push(HIRE_MERCENARY);
+            write_string(out, stack)?;
+            write_string(out, site)?;
+            write_string(out, site_title)?;
+            write_string(out, unit)?;
+            write_string(out, title)?;
+            write_i32(out, *level);
+            write_string(out, cost)?;
+            out.push(*line);
+            out.push(*flank);
+        }
+        Command::HireLeader {
+            city,
+            leader,
+            title,
+            description,
+            cost,
+        } => {
+            out.push(HIRE_LEADER);
+            write_string(out, city)?;
+            write_string(out, leader)?;
+            write_string(out, title)?;
+            write_string(out, description)?;
+            write_string(out, cost)?;
+        }
+        Command::UpgradeCity {
+            city,
+            title,
+            level,
+            cost,
+        } => {
+            out.push(UPGRADE_CITY);
+            write_string(out, city)?;
+            write_string(out, title)?;
+            write_i32(out, *level);
+            write_string(out, cost)?;
+        }
+        Command::PlantRod { stack, x, y, cost } => {
+            out.push(PLANT_ROD);
+            write_string(out, stack)?;
+            write_i32(out, *x);
+            write_i32(out, *y);
+            write_string(out, cost)?;
+        }
+        Command::RemoveRod { stack, x, y } => {
+            out.push(REMOVE_ROD);
+            write_string(out, stack)?;
+            write_i32(out, *x);
+            write_i32(out, *y);
+        }
         Command::Confirm => out.push(CONFIRM),
     }
     Ok(())
@@ -475,6 +644,8 @@ fn write_command(out: &mut Vec<u8>, command: &Command) -> ProtocolResult<()> {
 fn read_command(cursor: &mut Cursor<'_>) -> ProtocolResult<Command> {
     Ok(match cursor.u8()? {
         END_TURN => Command::EndTurn,
+        QUICK_SAVE => Command::QuickSave,
+        QUICK_LOAD => Command::QuickLoad,
         MOVE_STACK => Command::MoveStack {
             stack: cursor.string()?,
             x: cursor.i32()?,
@@ -548,6 +719,90 @@ fn read_command(cursor: &mut Cursor<'_>) -> ProtocolResult<Command> {
             stack: cursor.string()?,
             site: cursor.string()?,
             title: cursor.string()?,
+            x: cursor.i32()?,
+            y: cursor.i32()?,
+        },
+        RESEARCH_SPELL => Command::ResearchSpell {
+            spell: cursor.string()?,
+            title: cursor.string()?,
+            description: cursor.string()?,
+            cost: cursor.string()?,
+        },
+        CAST_SPELL => {
+            let spell = cursor.string()?;
+            let title = cursor.string()?;
+            let description = cursor.string()?;
+            let cost = cursor.string()?;
+            let (x, y) = if cursor.u8()? == 1 {
+                (Some(cursor.i32()?), Some(cursor.i32()?))
+            } else {
+                (None, None)
+            };
+            Command::CastSpell {
+                spell,
+                title,
+                description,
+                cost,
+                x,
+                y,
+                affects: cursor.string()?,
+            }
+        }
+        HIRE_UNIT => Command::HireUnit {
+            city: cursor.string()?,
+            unit: cursor.string()?,
+            title: cursor.string()?,
+            cost: cursor.string()?,
+            line: cursor.u8()?,
+            flank: cursor.u8()?,
+        },
+        PLACE_UNIT => Command::PlaceUnit {
+            unit: cursor.string()?,
+            title: cursor.string()?,
+            group: read_group(cursor)?,
+            line: cursor.u8()?,
+            flank: cursor.u8()?,
+        },
+        TRANSFER_UNIT => Command::TransferUnit {
+            unit: cursor.string()?,
+            title: cursor.string()?,
+            source: read_group(cursor)?,
+            target: read_group(cursor)?,
+            line: cursor.u8()?,
+            flank: cursor.u8()?,
+        },
+        HIRE_MERCENARY => Command::HireMercenary {
+            stack: cursor.string()?,
+            site: cursor.string()?,
+            site_title: cursor.string()?,
+            unit: cursor.string()?,
+            title: cursor.string()?,
+            level: cursor.i32()?,
+            cost: cursor.string()?,
+            line: cursor.u8()?,
+            flank: cursor.u8()?,
+        },
+        HIRE_LEADER => Command::HireLeader {
+            city: cursor.string()?,
+            leader: cursor.string()?,
+            title: cursor.string()?,
+            description: cursor.string()?,
+            cost: cursor.string()?,
+        },
+        UPGRADE_CITY => Command::UpgradeCity {
+            city: cursor.string()?,
+            title: cursor.string()?,
+            level: cursor.i32()?,
+            cost: cursor.string()?,
+        },
+        PLANT_ROD => Command::PlantRod {
+            stack: cursor.string()?,
+            x: cursor.i32()?,
+            y: cursor.i32()?,
+            cost: cursor.string()?,
+        },
+        REMOVE_ROD => Command::RemoveRod {
+            stack: cursor.string()?,
             x: cursor.i32()?,
             y: cursor.i32()?,
         },
@@ -672,6 +927,120 @@ fn read_dialog(cursor: &mut Cursor<'_>) -> ProtocolResult<Option<DialogView>> {
     }))
 }
 
+fn write_objective(out: &mut Vec<u8>, objective: Option<&str>) -> ProtocolResult<()> {
+    match objective {
+        Some(objective) => {
+            out.push(1);
+            write_string(out, objective)?;
+        }
+        None => out.push(0),
+    }
+    Ok(())
+}
+
+fn read_objective(cursor: &mut Cursor<'_>) -> ProtocolResult<Option<String>> {
+    if cursor.u8()? == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(cursor.string()?))
+    }
+}
+
+fn write_journal(out: &mut Vec<u8>, journal: &JournalView) -> ProtocolResult<()> {
+    write_string(out, &journal.title)?;
+    write_string(out, &journal.briefing)?;
+    write_count(out, journal.entries.len())?;
+    for entry in &journal.entries {
+        write_i32(out, entry.turn);
+        write_string(out, &entry.speaker)?;
+        write_string(out, &entry.emote)?;
+        write_string(out, &entry.text)?;
+    }
+    Ok(())
+}
+
+fn read_journal(cursor: &mut Cursor<'_>) -> ProtocolResult<JournalView> {
+    let title = cursor.string()?;
+    let briefing = cursor.string()?;
+    let count = cursor.u16()? as usize;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        entries.push(JournalEntry {
+            turn: cursor.i32()?,
+            speaker: cursor.string()?,
+            emote: cursor.string()?,
+            text: cursor.string()?,
+        });
+    }
+    Ok(JournalView {
+        title,
+        briefing,
+        entries,
+    })
+}
+
+fn write_goals(out: &mut Vec<u8>, goals: &[MapGoalView]) -> ProtocolResult<()> {
+    write_count(out, goals.len())?;
+    for goal in goals {
+        write_string(out, &goal.kind)?;
+        write_string(out, &goal.id)?;
+        write_string(out, &goal.name)?;
+        write_i32(out, goal.x);
+        write_i32(out, goal.y);
+        write_i32(out, goal.width);
+        write_i32(out, goal.height);
+    }
+    Ok(())
+}
+
+fn read_goals(cursor: &mut Cursor<'_>) -> ProtocolResult<Vec<MapGoalView>> {
+    let count = cursor.u16()? as usize;
+    let mut goals = Vec::with_capacity(count);
+    for _ in 0..count {
+        goals.push(MapGoalView {
+            kind: cursor.string()?,
+            id: cursor.string()?,
+            name: cursor.string()?,
+            x: cursor.i32()?,
+            y: cursor.i32()?,
+            width: cursor.i32()?,
+            height: cursor.i32()?,
+        });
+    }
+    Ok(goals)
+}
+
+fn write_income(out: &mut Vec<u8>, income: Option<&TurnIncomeView>) -> ProtocolResult<()> {
+    let Some(income) = income else {
+        out.push(0);
+        return Ok(());
+    };
+    out.push(1);
+    write_i32(out, income.turn);
+    write_i32(out, income.gold);
+    write_i32(out, income.death_mana);
+    write_i32(out, income.rune_mana);
+    write_i32(out, income.life_mana);
+    write_i32(out, income.infernal_mana);
+    write_i32(out, income.grove_mana);
+    Ok(())
+}
+
+fn read_income(cursor: &mut Cursor<'_>) -> ProtocolResult<Option<TurnIncomeView>> {
+    if cursor.u8()? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(TurnIncomeView {
+        turn: cursor.i32()?,
+        gold: cursor.i32()?,
+        death_mana: cursor.i32()?,
+        rune_mana: cursor.i32()?,
+        life_mana: cursor.i32()?,
+        infernal_mana: cursor.i32()?,
+        grove_mana: cursor.i32()?,
+    }))
+}
+
 fn write_group(out: &mut Vec<u8>, group: &UnitGroup) -> ProtocolResult<()> {
     match group {
         UnitGroup::Stack(id) => {
@@ -700,16 +1069,37 @@ fn write_unit(out: &mut Vec<u8>, unit: &UnitView) -> ProtocolResult<()> {
     write_i32(out, unit.hp);
     write_i32(out, unit.max_hp);
     write_i32(out, unit.level);
+    match (unit.line, unit.flank) {
+        (Some(line), Some(flank)) => {
+            out.push(1);
+            out.push(line);
+            out.push(flank);
+        }
+        (None, None) => out.push(0),
+        _ => return Err(fail("unit slot is incomplete")),
+    }
     Ok(())
 }
 
 fn read_unit(cursor: &mut Cursor<'_>) -> ProtocolResult<UnitView> {
+    let id = cursor.string()?;
+    let definition = cursor.string()?;
+    let hp = cursor.i32()?;
+    let max_hp = cursor.i32()?;
+    let level = cursor.i32()?;
+    let (line, flank) = if cursor.u8()? == 1 {
+        (Some(cursor.u8()?), Some(cursor.u8()?))
+    } else {
+        (None, None)
+    };
     Ok(UnitView {
-        id: cursor.string()?,
-        definition: cursor.string()?,
-        hp: cursor.i32()?,
-        max_hp: cursor.i32()?,
-        level: cursor.i32()?,
+        id,
+        definition,
+        hp,
+        max_hp,
+        level,
+        line,
+        flank,
     })
 }
 
@@ -835,6 +1225,8 @@ mod tests {
                     hp: 7,
                     max_hp: 10,
                     level: 1,
+                    line: None,
+                    flank: None,
                 }],
             }],
             cities: vec![],
@@ -846,6 +1238,10 @@ mod tests {
             hotseat_turn: None,
             reward: None,
             dialog: None,
+            income: None,
+            objective: None,
+            journal: JournalView::empty(),
+            goals: vec![],
             battle_units: vec![],
             commands: vec![Command::EndTurn],
         }
@@ -855,10 +1251,11 @@ mod tests {
     fn end_turn_fixture_matches_the_host() {
         let bytes = encode_request(&sample()).unwrap();
         let expected = [
-            71, 76, 65, 71, 10, 0, 1, 1, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            71, 76, 65, 71, 15, 0, 1, 1, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 1, 0, 1, 0, 115, 1, 0, 0, 0,
             4, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 1, 1, 0, 1, 0, 117, 1, 0, 100, 7, 0, 0, 0, 10, 0,
-            0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+            0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 1, 0, 0, 0, 0,
         ];
         assert_eq!(bytes, expected);
         assert_eq!(decode_request(&bytes).unwrap(), sample());
@@ -894,6 +1291,8 @@ mod tests {
                     hp: 30,
                     max_hp: 60,
                     level: 2,
+                    line: Some(0),
+                    flank: Some(2),
                 }],
             }],
             buildings: vec![BuildingView {
@@ -947,6 +1346,35 @@ mod tests {
                 speaker: "Squire".into(),
                 text: "Greetings".into(),
             }),
+            income: Some(TurnIncomeView {
+                turn: 7,
+                gold: 10,
+                death_mana: 2,
+                rune_mana: 0,
+                life_mana: 3,
+                infernal_mana: 0,
+                grove_mana: 1,
+            }),
+            objective: Some("Hold the pass".into()),
+            journal: JournalView {
+                title: "The Pass".into(),
+                briefing: "Winter is coming.".into(),
+                entries: vec![JournalEntry {
+                    turn: 3,
+                    speaker: "Squire".into(),
+                    emote: String::new(),
+                    text: "The road is clear.".into(),
+                }],
+            },
+            goals: vec![MapGoalView {
+                kind: "stack".into(),
+                id: "e".into(),
+                name: String::new(),
+                x: 8,
+                y: 9,
+                width: 1,
+                height: 1,
+            }],
             battle_units: vec![BattleUnitView {
                 id: 8,
                 side: Side::Defender,
@@ -1022,7 +1450,91 @@ mod tests {
                     x: 4,
                     y: 4,
                 },
+                Command::ResearchSpell {
+                    spell: "restore".into(),
+                    title: "Restoration".into(),
+                    description: "Restores movement".into(),
+                    cost: "200 gold".into(),
+                },
+                Command::CastSpell {
+                    spell: "veil".into(),
+                    title: "Veil".into(),
+                    description: "Covers the land".into(),
+                    cost: "0 gold".into(),
+                    x: Some(1),
+                    y: Some(1),
+                    affects: "enemy stack e".into(),
+                },
+                Command::CastSpell {
+                    spell: "mist".into(),
+                    title: "Mist".into(),
+                    description: "The whole land".into(),
+                    cost: "0 gold".into(),
+                    x: None,
+                    y: None,
+                    affects: String::new(),
+                },
+                Command::HireUnit {
+                    city: "capital".into(),
+                    unit: "soldier".into(),
+                    title: "Soldier".into(),
+                    cost: "100 gold".into(),
+                    line: 1,
+                    flank: 0,
+                },
+                Command::PlaceUnit {
+                    unit: "u2".into(),
+                    title: "Guard".into(),
+                    group: UnitGroup::City("capital".into()),
+                    line: 0,
+                    flank: 2,
+                },
+                Command::TransferUnit {
+                    unit: "u2".into(),
+                    title: "Guard".into(),
+                    source: UnitGroup::City("capital".into()),
+                    target: UnitGroup::Stack("a".into()),
+                    line: 1,
+                    flank: 1,
+                },
+                Command::HireMercenary {
+                    stack: "a".into(),
+                    site: "camp".into(),
+                    site_title: "Mercenaries".into(),
+                    unit: "wolf".into(),
+                    title: "Wolf".into(),
+                    level: 3,
+                    cost: "50 gold".into(),
+                    line: 0,
+                    flank: 0,
+                },
+                Command::HireLeader {
+                    city: "capital".into(),
+                    leader: "warrior".into(),
+                    title: "Warrior".into(),
+                    description: "Leads the army.".into(),
+                    cost: "200 gold".into(),
+                },
+                Command::UpgradeCity {
+                    city: "town".into(),
+                    title: "Town".into(),
+                    level: 2,
+                    cost: "150 gold".into(),
+                },
+                Command::PlantRod {
+                    stack: "a".into(),
+                    x: 4,
+                    y: 5,
+                    cost: "150 gold".into(),
+                },
+                Command::RemoveRod {
+                    stack: "a".into(),
+                    x: 4,
+                    y: 6,
+                },
                 Command::EndTurn,
+                Command::QuickSave,
+                Command::QuickLoad,
                 Command::Confirm,
             ],
         };
