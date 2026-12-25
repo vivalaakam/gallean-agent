@@ -1,28 +1,18 @@
 use std::collections::HashMap;
-use std::ops::Range;
 
 use gallean_agent::protobuf::InspectTarget;
-use gallean_agent::protocol::{formation_slot, ActRequest, Command, Phase, UnitGroup};
-use ratatui::layout::Rect;
-use ratatui::text::Line;
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
-use ratatui::Frame;
+use gallean_agent::protocol::{formation_slot, ActRequest, Command, Phase};
 use serde_json::json;
 use std::sync::OnceLock;
 
-use super::markdown;
-
-use super::situation::{
-    battle_line, city_line, command_line, current_unit_line, stack_line, unit_line,
-};
+use super::situation::{battle_line, city_line, current_unit_line, stack_line, unit_line};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum DetailRef {
+pub(crate) enum DetailRef {
     WorldUnit(String),
     BattleUnit(i32),
     Stack(String),
     City(String),
-    Item(String),
 }
 
 impl DetailRef {
@@ -32,7 +22,6 @@ impl DetailRef {
             Self::BattleUnit(id) => InspectTarget::Unit(id.to_string()),
             Self::Stack(id) => InspectTarget::Stack(id.clone()),
             Self::City(id) => InspectTarget::City(id.clone()),
-            Self::Item(id) => InspectTarget::Item(id.clone()),
         }
     }
 }
@@ -50,7 +39,6 @@ pub(super) fn detail_card(request: &ActRequest, detail: &DetailRef) -> DetailCar
         DetailRef::BattleUnit(id) => battle_unit_card(request, *id),
         DetailRef::Stack(id) => stack_card(request, id),
         DetailRef::City(id) => city_card(request, id),
-        DetailRef::Item(id) => item_card(request, id),
     }
 }
 
@@ -204,24 +192,6 @@ fn city_card(request: &ActRequest, id: &str) -> DetailCard {
     }
 }
 
-fn item_card(request: &ActRequest, id: &str) -> DetailCard {
-    let Some(title) = request.commands.iter().find_map(|command| match command {
-        Command::TransferItem { item, title, .. } if item == id => Some(title.clone()),
-        _ => None,
-    }) else {
-        return DetailCard {
-            title: id.to_owned(),
-            lines: vec![format!("id: {id}"), "status: unknown item".to_owned()],
-            markdown: false,
-        };
-    };
-    DetailCard {
-        title,
-        lines: vec![format!("id: {id}")],
-        markdown: false,
-    }
-}
-
 pub(super) fn item_markdown_card(fallback: DetailCard, text: &str) -> DetailCard {
     static HANDLEBARS: OnceLock<handlebars::Handlebars<'static>> = OnceLock::new();
     let handlebars = HANDLEBARS.get_or_init(|| {
@@ -354,277 +324,4 @@ pub(super) fn detail_index(request: &ActRequest) -> HashMap<String, DetailRef> {
         }
     }
     index
-}
-
-pub(super) fn command_detail_spans(
-    command: &Command,
-    request: &ActRequest,
-) -> Vec<(Range<usize>, DetailRef)> {
-    let text = command_line(command, request);
-    let mut spans = Vec::new();
-    match command {
-        Command::HealUnit { unit, group } | Command::ResurrectUnit { unit, group } => {
-            push_world_unit(&mut spans, &text, unit, 0);
-            push_group(&mut spans, &text, group, 0);
-        }
-        Command::HireUnit { city, unit, .. } => {
-            push_city_token(&mut spans, &text, city, 0);
-            push_world_unit(&mut spans, &text, unit, 0);
-        }
-        Command::SwapUnit { unit, group, .. } => {
-            push_world_unit(&mut spans, &text, unit, 0);
-            push_group(&mut spans, &text, group, 0);
-        }
-        Command::TransferUnit {
-            unit,
-            source,
-            target,
-            ..
-        } => {
-            push_world_unit(&mut spans, &text, unit, 0);
-            let after = push_group(&mut spans, &text, source, 0).unwrap_or(0);
-            push_group(&mut spans, &text, target, after);
-        }
-        Command::TransferItem {
-            item,
-            source,
-            target,
-            ..
-        } => {
-            push_item_token(&mut spans, &text, item, 0);
-            let after = push_group(&mut spans, &text, source, 0).unwrap_or(0);
-            push_group(&mut spans, &text, target, after);
-        }
-        Command::TransferInventory { source, target } => {
-            let after = push_group(&mut spans, &text, source, 0).unwrap_or(0);
-            push_group(&mut spans, &text, target, after);
-        }
-        Command::HireMercenary { stack, unit, .. } => {
-            push_stack_token(&mut spans, &text, stack, 0);
-            push_world_unit(&mut spans, &text, unit, 0);
-        }
-        Command::HireLeader { city, .. } | Command::UpgradeCity { city, .. } => {
-            push_city_token(&mut spans, &text, city, 0);
-        }
-        Command::MoveStack { stack, .. }
-        | Command::ExitStack { stack }
-        | Command::PickUpBag { stack, .. }
-        | Command::VisitSite { stack, .. }
-        | Command::PlantRod { stack, .. }
-        | Command::RemoveRod { stack, .. }
-        | Command::LearnLeaderUpgrade { stack, .. }
-        | Command::PostponeLeaderUpgrade { stack }
-        | Command::OpenLeaderUpgrade { stack } => {
-            push_stack_token(&mut spans, &text, stack, 0);
-        }
-        Command::AttackStack { stack, target } => {
-            let after = push_stack_token(&mut spans, &text, stack, 0).unwrap_or(0);
-            push_stack_token(&mut spans, &text, target, after);
-        }
-        Command::AttackRuin { stack, .. } => {
-            push_stack_token(&mut spans, &text, stack, 0);
-        }
-        Command::Defend { unit }
-        | Command::Wait { unit }
-        | Command::Skip { unit }
-        | Command::Retreat { unit }
-        | Command::AttackTile { attacker: unit, .. } => {
-            push_battle_token(&mut spans, &text, *unit, 0);
-        }
-        Command::AttackUnit { attacker, target } => {
-            if let Some(range) = find_token(&text, &attacker.to_string(), 0) {
-                let after = range.end;
-                spans.push((range, DetailRef::BattleUnit(*attacker)));
-                push_battle_token(&mut spans, &text, *target, after);
-            }
-        }
-        _ => {}
-    }
-    spans
-}
-
-fn push_world_unit(
-    spans: &mut Vec<(Range<usize>, DetailRef)>,
-    text: &str,
-    unit: &str,
-    from: usize,
-) {
-    if let Some(range) = find_token(text, unit, from) {
-        spans.push((range, DetailRef::WorldUnit(unit.to_owned())));
-    }
-}
-
-fn push_item_token(
-    spans: &mut Vec<(Range<usize>, DetailRef)>,
-    text: &str,
-    item: &str,
-    from: usize,
-) {
-    if let Some(range) = find_token(text, item, from) {
-        spans.push((range, DetailRef::Item(item.to_owned())));
-    }
-}
-
-fn push_stack_token(
-    spans: &mut Vec<(Range<usize>, DetailRef)>,
-    text: &str,
-    stack: &str,
-    from: usize,
-) -> Option<usize> {
-    let range = find_token(text, stack, from)?;
-    let end = range.end;
-    spans.push((range, DetailRef::Stack(stack.to_owned())));
-    Some(end)
-}
-
-fn push_city_token(
-    spans: &mut Vec<(Range<usize>, DetailRef)>,
-    text: &str,
-    city: &str,
-    from: usize,
-) {
-    if let Some(range) = find_token(text, city, from) {
-        spans.push((range, DetailRef::City(city.to_owned())));
-    }
-}
-
-fn push_group(
-    spans: &mut Vec<(Range<usize>, DetailRef)>,
-    text: &str,
-    group: &UnitGroup,
-    from: usize,
-) -> Option<usize> {
-    match group {
-        UnitGroup::Stack(stack) => push_stack_token(spans, text, stack, from),
-        UnitGroup::City(city) => {
-            let range = find_token(text, city, from)?;
-            let end = range.end;
-            spans.push((range, DetailRef::City(city.clone())));
-            Some(end)
-        }
-    }
-}
-
-fn push_battle_token(spans: &mut Vec<(Range<usize>, DetailRef)>, text: &str, id: i32, from: usize) {
-    if let Some(range) = find_token(text, &id.to_string(), from) {
-        spans.push((range, DetailRef::BattleUnit(id)));
-    }
-}
-
-fn find_token(text: &str, token: &str, from: usize) -> Option<Range<usize>> {
-    if token.is_empty() || from > text.len() {
-        return None;
-    }
-    let mut start = from;
-    while let Some(offset) = text[start..].find(token) {
-        let begin = start + offset;
-        let end = begin + token.len();
-        let before = text[..begin].chars().next_back();
-        let after = text[end..].chars().next();
-        if !before.is_some_and(is_ident) && !after.is_some_and(is_ident) {
-            return Some(begin..end);
-        }
-        start = begin + token.chars().next().map_or(1, char::len_utf8);
-        if start > text.len() {
-            break;
-        }
-    }
-    None
-}
-
-fn is_ident(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_' || ch == '-'
-}
-
-pub(super) fn draw_detail_modal(
-    frame: &mut Frame,
-    area: Rect,
-    card: &DetailCard,
-    scroll: &mut u16,
-) -> Vec<(Rect, DetailRef)> {
-    let width = area.width.saturating_sub(4).clamp(1, 72);
-    if width <= 2 || area.height <= 2 {
-        return Vec::new();
-    }
-    let lines: Vec<Line<'static>> = if card.markdown {
-        markdown::render(&card.lines.join("\n"))
-    } else {
-        card.lines
-            .iter()
-            .map(|line| Line::from(line.clone()))
-            .collect()
-    };
-    let height = u16::try_from(lines.len() + 2)
-        .unwrap_or(u16::MAX)
-        .min(area.height);
-    if height <= 2 {
-        return Vec::new();
-    }
-    let rect = Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
-        width,
-        height,
-    );
-    let inner = Rect::new(
-        rect.x.saturating_add(1),
-        rect.y.saturating_add(1),
-        rect.width.saturating_sub(2),
-        rect.height.saturating_sub(2),
-    );
-    let paragraph = Paragraph::new(lines.clone()).wrap(Wrap { trim: false });
-    let max_scroll = paragraph
-        .line_count(inner.width)
-        .saturating_sub(usize::from(inner.height));
-    *scroll = (*scroll).min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
-    let scroll_offset = usize::from(*scroll);
-
-    let mut hits = Vec::new();
-    if !card.markdown {
-        let visible_end = scroll_offset + usize::from(inner.height);
-        let mut visual = 0usize;
-        for line in &card.lines {
-            let rows = Paragraph::new(Line::from(line.as_str()))
-                .wrap(Wrap { trim: false })
-                .line_count(inner.width)
-                .max(1);
-            if let Some(id) = item_line_id(line) {
-                let start = visual.max(scroll_offset);
-                let end = (visual + rows).min(visible_end);
-                if start < end {
-                    let y = inner.y + u16::try_from(start - scroll_offset).unwrap_or(0);
-                    let rows = u16::try_from(end - start).unwrap_or(1);
-                    hits.push((
-                        Rect::new(inner.x, y, inner.width, rows),
-                        DetailRef::Item(id),
-                    ));
-                }
-            }
-            visual += rows;
-            if visual >= visible_end + 100 {
-                break;
-            }
-        }
-    }
-
-    frame.render_widget(Clear, rect);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(
-                Block::bordered()
-                    .title(card.title.clone())
-                    .title_bottom("esc close  ↑↓ scroll"),
-            )
-            .wrap(Wrap { trim: false })
-            .scroll((*scroll, 0)),
-        rect,
-    );
-    hits
-}
-
-fn item_line_id(line: &str) -> Option<String> {
-    let rest = line.trim_start().strip_prefix("item ")?;
-    let (id, _) = rest.split_once(':')?;
-    let id = id.trim();
-    (!id.is_empty()).then(|| id.to_owned())
 }

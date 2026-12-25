@@ -156,12 +156,19 @@ impl MapView {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
             return None;
         }
-        let ch = self.rows.get(y as usize)?.as_bytes().get(x as usize)?;
-        Some(match ch {
-            b'0'..=b'9' => ch - b'0',
-            b'A'..=b'V' => ch - b'A' + 10,
-            _ => 31,
-        })
+        let row = self.rows.get(y as usize)?.as_bytes();
+        let start = (x as usize).checked_mul(2)?;
+        let hi = from_hex(*row.get(start)?)?;
+        let lo = from_hex(*row.get(start + 1)?)?;
+        Some((hi << 4) | lo)
+    }
+}
+
+fn from_hex(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -668,6 +675,19 @@ pub fn fail(message: impl Into<String>) -> ProtocolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_cell_reads_a_hex_byte() {
+        let map = MapView {
+            width: 3,
+            height: 1,
+            rows: vec!["000114".into()],
+        };
+        assert_eq!(map.cell(0, 0), Some(0));
+        assert_eq!(map.cell(1, 0), Some(1));
+        assert_eq!(map.cell(2, 0), Some(0x14));
+        assert_eq!(map.cell(3, 0), None);
+    }
 
     #[test]
     fn command_log_text_names_the_action() {

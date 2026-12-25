@@ -5,8 +5,8 @@ use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::Layer;
 
-pub(super) struct LogLayer {
-    pub(super) lines: Arc<Mutex<VecDeque<String>>>,
+pub(crate) struct LogLayer {
+    pub(crate) lines: Arc<Mutex<VecDeque<String>>>,
 }
 
 struct Recorder(String);

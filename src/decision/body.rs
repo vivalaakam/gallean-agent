@@ -28,7 +28,7 @@ pub(super) fn decision_body(
         model,
         state,
         "action",
-        crate::tui::DECISION_INSTRUCTIONS,
+        crate::app::DECISION_INSTRUCTIONS,
         &options,
     )
 }

@@ -74,44 +74,6 @@ impl AgentIdentity {
     }
 }
 
-pub fn watch(
-    identity: AgentIdentity,
-    mut update: impl FnMut(Option<ActRequest>),
-    stopped: impl Fn() -> bool,
-    pairing_notice: impl Fn(&str),
-) -> Result<(), ClientError> {
-    let mut connection = Connection::new(identity, &pairing_notice);
-    let mut previous = None;
-    let mut nonce = None;
-    while !stopped() {
-        let result = connection.request(protobuf::observe(false, nonce));
-        let unchanged = result
-            .as_ref()
-            .is_ok_and(|result| observation_unchanged(result, nonce));
-        if !unchanged {
-            let snapshot = match result {
-                Ok(result) => {
-                    nonce = result.nonce.filter(|_| result.snapshot.is_some());
-                    result.snapshot
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "waiting for the game server");
-                    nonce = None;
-                    None
-                }
-            };
-            if snapshot != previous {
-                previous = snapshot.clone();
-                update(snapshot);
-            }
-        }
-        if !stopped() {
-            std::thread::sleep(Duration::from_millis(350));
-        }
-    }
-    Ok(())
-}
-
 pub struct InspectRequest {
     pub target: protobuf::InspectTarget,
     pub reply: Sender<Vec<Inspected>>,
@@ -131,31 +93,42 @@ fn service_inspect(connection: &Connection, requests: &Receiver<InspectRequest>)
 
 pub fn play_shared(
     identity: AgentIdentity,
-    mut update: impl FnMut(Option<(ActRequest, Sender<u16>)>),
+    mut update: impl FnMut(Option<(ActRequest, Sender<u16>, Option<uuid::Uuid>)>),
     stopped: impl Fn() -> bool,
     pairing_notice: impl Fn(&str),
     inspect: &Receiver<InspectRequest>,
 ) -> Result<(), ClientError> {
     let mut connection = Connection::new(identity, &pairing_notice);
     let mut pending = None;
+    let mut refresh = true;
     while !stopped() {
-        let nonce = pending.as_ref().map(|(id, _)| *id);
-        let result = connection.request(protobuf::observe(true, nonce));
-        if !result
-            .as_ref()
-            .is_ok_and(|result| observation_unchanged(result, nonce))
-        {
-            let next = result
-                .ok()
-                .and_then(|result| result.nonce.zip(result.snapshot));
-            match next {
-                Some((id, snapshot)) if nonce != Some(id) => {
-                    let (reply, selection) = mpsc::channel();
-                    pending = Some((id, selection));
-                    update(Some((snapshot, reply)));
+        if refresh {
+            let nonce = pending.as_ref().map(|(id, _)| *id);
+            let result = connection.request(protobuf::observe(true, nonce));
+            refresh = !result
+                .as_ref()
+                .is_ok_and(|result| matches!(result.status.as_str(), "ready" | "unchanged"));
+            if !result
+                .as_ref()
+                .is_ok_and(|result| observation_unchanged(result, nonce))
+            {
+                let parsed = result.ok();
+                let next = parsed.and_then(|result| {
+                    let play_id = result.play_id;
+                    result
+                        .nonce
+                        .zip(result.snapshot)
+                        .map(|(id, snapshot)| (id, snapshot, play_id))
+                });
+                match next {
+                    Some((id, snapshot, play_id)) if nonce != Some(id) => {
+                        let (reply, selection) = mpsc::channel();
+                        pending = Some((id, selection));
+                        update(Some((snapshot, reply, play_id)));
+                    }
+                    None if pending.take().is_some() => update(None),
+                    _ => {}
                 }
-                None if pending.take().is_some() => update(None),
-                _ => {}
             }
         }
 
@@ -168,11 +141,17 @@ pub fn play_shared(
                     tracing::warn!(%error, "command rejected");
                 }
                 pending = None;
+                refresh = true;
             }
         } else {
             std::thread::sleep(Duration::from_millis(200));
         }
         service_inspect(&connection, inspect);
+        if !refresh {
+            refresh = connection
+                .wait_for_change(Duration::from_millis(100))
+                .unwrap_or(true);
+        }
     }
     Ok(())
 }
@@ -184,28 +163,13 @@ fn observation_unchanged(result: &ToolResult, nonce: Option<u64>) -> bool {
         && result.snapshot.is_none()
 }
 
-pub(crate) struct GameSession<'a> {
-    connection: Connection<'a>,
-}
-
-impl<'a> GameSession<'a> {
-    pub(crate) fn new(identity: AgentIdentity, pairing_notice: &'a dyn Fn(&str)) -> Self {
-        Self {
-            connection: Connection::new(identity, pairing_notice),
-        }
-    }
-
-    pub(crate) fn request(&mut self, command: ControlCommand) -> Result<ToolResult, ClientError> {
-        self.connection.request(command)
-    }
-}
-
 struct Connection<'a> {
     address: SocketAddr,
     transport: OnceCell<(Runtime, GameControlClient<Channel>)>,
     credential: Credential,
     signing: Option<Signing>,
     last_notice: Option<(String, Option<String>)>,
+    changes: Option<tonic::Streaming<protobuf::GameChange>>,
     pairing_notice: &'a dyn Fn(&str),
 }
 
@@ -222,6 +186,7 @@ impl<'a> Connection<'a> {
             credential: identity.credential,
             signing: None,
             last_notice: None,
+            changes: None,
             pairing_notice,
         }
     }
@@ -232,6 +197,7 @@ impl<'a> Connection<'a> {
     }
 
     fn refresh_signing(&mut self) -> Result<ToolResult, ClientError> {
+        self.changes = None;
         let key_id = self.credential.id().to_owned();
         let mut result = self.grpc(|runtime, mut client| {
             runtime.block_on(client.challenge(protobuf::ChallengeRequest { key_id }))
@@ -322,7 +288,7 @@ pub fn play(
         };
         service_inspect(&connection, inspect);
         if let Some(session) = session {
-            let result = play_session(&connection, &session, &mut choose, &stopped, inspect);
+            let result = play_session(&mut connection, &session, &mut choose, &stopped, inspect);
             let _ = connection.call(ControlCommand {
                 tool: ToolKind::ReleaseControl as i32,
                 arguments: Some(ControlArguments {
@@ -341,13 +307,21 @@ pub fn play(
 }
 
 fn play_session(
-    connection: &Connection,
+    connection: &mut Connection,
     session: &str,
     choose: &mut impl FnMut(ActRequest, &mut dyn FnMut()) -> Option<u16>,
     stopped: &impl Fn() -> bool,
     inspect: &Receiver<InspectRequest>,
 ) -> Result<(), ClientError> {
+    let mut refresh = true;
     while !stopped() {
+        if !refresh {
+            service_inspect(connection, inspect);
+            refresh = connection.wait_for_change(Duration::from_millis(100))?;
+            if !refresh {
+                continue;
+            }
+        }
         let result = connection.call(ControlCommand {
             tool: ToolKind::Observe as i32,
             arguments: Some(ControlArguments {
@@ -355,6 +329,7 @@ fn play_session(
                 ..Default::default()
             }),
         })?;
+        refresh = result.status == "ready";
         if !matches!(result.status.as_str(), "ready" | "waiting") {
             break;
         }
@@ -392,6 +367,15 @@ fn tool_call(
     command: ControlCommand,
     (credential, signing): (&Credential, &Signing),
 ) -> Result<ToolResult, ClientError> {
+    let request = signed_request(command, credential, signing)?;
+    connection.grpc(|runtime, mut client| runtime.block_on(client.execute(request)))
+}
+
+fn signed_request(
+    command: ControlCommand,
+    credential: &Credential,
+    signing: &Signing,
+) -> Result<protobuf::SignedCommand, ClientError> {
     let sequence = signing
         .sequence
         .get()
@@ -401,24 +385,17 @@ fn tool_call(
     signing.sequence.set(sequence);
     let mut message = format!("{}\n{sequence}\n", signing.epoch).into_bytes();
     message.extend_from_slice(&command.encode_to_vec());
-    let request = protobuf::SignedCommand {
+    Ok(protobuf::SignedCommand {
         key_id: credential.id().to_owned(),
         sequence,
         signature: credential.sign(&message).as_ref().to_vec(),
         command: Some(command),
-    };
-    connection.grpc(|runtime, mut client| runtime.block_on(client.execute(request)))
+    })
 }
 
 impl Connection<'_> {
-    fn grpc(
-        &self,
-        call: impl FnOnce(
-            &Runtime,
-            GameControlClient<Channel>,
-        ) -> Result<tonic::Response<protobuf::ControlResult>, tonic::Status>,
-    ) -> Result<ToolResult, ClientError> {
-        let (runtime, client) = match self.transport.get() {
+    fn transport(&self) -> Result<&(Runtime, GameControlClient<Channel>), ClientError> {
+        Ok(match self.transport.get() {
             Some(transport) => transport,
             None => {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -433,7 +410,47 @@ impl Connection<'_> {
                     GameControlClient::new(channel).max_decoding_message_size(MAX_RESPONSE);
                 self.transport.get_or_init(|| (runtime, client))
             }
-        };
+        })
+    }
+
+    fn wait_for_change(&mut self, timeout: Duration) -> Result<bool, ClientError> {
+        if self.changes.is_none() {
+            let signing = self.signing.as_ref().ok_or(ClientError::NoChallenge)?;
+            let request =
+                signed_request(protobuf::observe(false, None), &self.credential, signing)?;
+            let (runtime, client) = self.transport()?;
+            self.changes = Some(
+                runtime
+                    .block_on(client.clone().watch(request))
+                    .map_err(Box::new)?
+                    .into_inner(),
+            );
+        }
+        let (runtime, _) = self.transport.get().expect("transport was initialized");
+        let stream = self.changes.as_mut().expect("subscription was initialized");
+        match runtime.block_on(async { tokio::time::timeout(timeout, stream.message()).await }) {
+            Err(_) => Ok(false),
+            Ok(Ok(Some(_))) => Ok(true),
+            Ok(result) => {
+                self.changes = None;
+                Err(Box::new(
+                    result
+                        .err()
+                        .unwrap_or_else(|| tonic::Status::unavailable("game change stream ended")),
+                )
+                .into())
+            }
+        }
+    }
+
+    fn grpc(
+        &self,
+        call: impl FnOnce(
+            &Runtime,
+            GameControlClient<Channel>,
+        ) -> Result<tonic::Response<protobuf::ControlResult>, tonic::Status>,
+    ) -> Result<ToolResult, ClientError> {
+        let (runtime, client) = self.transport()?;
         let result = call(runtime, client.clone())
             .map_err(Box::new)?
             .into_inner();
@@ -475,6 +492,26 @@ mod tests {
 
         #[tonic::async_trait]
         impl GameControl for TestGame {
+            type WatchStream =
+                tokio_stream::wrappers::ReceiverStream<Result<protobuf::GameChange, Status>>;
+
+            async fn watch(
+                &self,
+                _: Request<protobuf::SignedCommand>,
+            ) -> Result<Response<Self::WatchStream>, Status> {
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                tokio::spawn(async move {
+                    tx.send(Ok(protobuf::GameChange { revision: 7 }))
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = tx.send(Ok(protobuf::GameChange { revision: 8 })).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                });
+                Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+                    rx,
+                )))
+            }
             async fn challenge(
                 &self,
                 _: Request<protobuf::ChallengeRequest>,
@@ -543,8 +580,182 @@ mod tests {
                 .status,
             "waiting"
         );
+        assert!(connection.wait_for_change(Duration::from_secs(1)).unwrap());
+        assert!(!connection
+            .wait_for_change(Duration::from_millis(20))
+            .unwrap());
+        assert!(connection.wait_for_change(Duration::from_secs(1)).unwrap());
         drop(connection);
         stop.send(()).unwrap();
+        server.join().unwrap();
+    }
+    #[test]
+    fn shared_client_refreshes_on_push_and_accepts_actions_while_idle() {
+        use protobuf::game_control_server::{GameControl, GameControlServer};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tonic::{Request, Response, Status};
+
+        struct Game {
+            revision: Arc<AtomicU64>,
+            observes: Arc<AtomicUsize>,
+            acted: Sender<()>,
+            subscribers:
+                Arc<Mutex<Vec<tokio::sync::mpsc::Sender<Result<protobuf::GameChange, Status>>>>>,
+        }
+        #[tonic::async_trait]
+        impl GameControl for Game {
+            type WatchStream =
+                tokio_stream::wrappers::ReceiverStream<Result<protobuf::GameChange, Status>>;
+            async fn challenge(
+                &self,
+                _: Request<protobuf::ChallengeRequest>,
+            ) -> Result<Response<protobuf::ControlResult>, Status> {
+                Ok(Response::new(protobuf::ControlResult {
+                    status: protobuf::ControlStatus::Challenge as i32,
+                    epoch: Some("0123456789abcdef0123456789abcdef".into()),
+                    sequence: Some(0),
+                    ..Default::default()
+                }))
+            }
+            async fn watch(
+                &self,
+                _: Request<protobuf::SignedCommand>,
+            ) -> Result<Response<Self::WatchStream>, Status> {
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                tx.send(Ok(protobuf::GameChange {
+                    revision: self.revision.load(Ordering::SeqCst),
+                }))
+                .await
+                .unwrap();
+                self.subscribers.lock().unwrap().push(tx);
+                Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+                    rx,
+                )))
+            }
+            async fn execute(
+                &self,
+                request: Request<protobuf::SignedCommand>,
+            ) -> Result<Response<protobuf::ControlResult>, Status> {
+                let command = request.into_inner().command.unwrap();
+                let args = command.arguments.unwrap_or_default();
+                if command.tool == ToolKind::Act as i32 {
+                    self.acted.send(()).unwrap();
+                    return Ok(Response::new(protobuf::ControlResult {
+                        status: protobuf::ControlStatus::Accepted as i32,
+                        ..Default::default()
+                    }));
+                }
+                self.observes.fetch_add(1, Ordering::SeqCst);
+                let revision = self.revision.load(Ordering::SeqCst);
+                if args.if_nonce == Some(revision) {
+                    return Ok(Response::new(protobuf::ControlResult {
+                        status: protobuf::ControlStatus::Unchanged as i32,
+                        nonce: Some(revision),
+                        ..Default::default()
+                    }));
+                }
+                let response = protobuf::ControlResult {
+                    status: protobuf::ControlStatus::Ready as i32,
+                    nonce: Some(revision),
+                    snapshot: Some(protobuf::Snapshot {
+                        version: u32::from(gallean_agent::protocol::VERSION),
+                        phase: protobuf::Phase::World as i32,
+                        player_id: 1,
+                        turn: revision as i32,
+                        journal: Some(protobuf::JournalView::default()),
+                        commands: vec![protobuf::Command {
+                            kind: protobuf::CommandKind::EndTurn as i32,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                assert!(
+                    protobuf::decode_result(response.clone()).is_ok(),
+                    "mock response must decode: {:?}",
+                    protobuf::decode_result(response.clone())
+                );
+                Ok(Response::new(response))
+            }
+        }
+        let listener = std::net::TcpListener::bind((DEFAULT_ADDRESS.ip(), 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let revision = Arc::new(AtomicU64::new(1));
+        let observes = Arc::new(AtomicUsize::new(0));
+        let subscribers = Arc::new(Mutex::new(Vec::new()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (acted, actions) = mpsc::channel();
+        let game = Game {
+            revision: revision.clone(),
+            observes: observes.clone(),
+            subscribers: subscribers.clone(),
+            acted,
+        };
+        let (shutdown, ended) = tokio::sync::oneshot::channel::<()>();
+        let server = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let incoming = tokio_stream::wrappers::TcpListenerStream::new(
+                        tokio::net::TcpListener::from_std(listener).unwrap(),
+                    );
+                    tonic::transport::Server::builder()
+                        .add_service(GameControlServer::new(game))
+                        .serve_with_incoming_shutdown(incoming, async {
+                            let _ = ended.await;
+                        })
+                        .await
+                        .unwrap();
+                });
+        });
+        let (updates, frames) = mpsc::channel();
+        let stop_client = stopped.clone();
+        let client = std::thread::spawn(move || {
+            let (_inspect, requests) = mpsc::channel();
+            play_shared(
+                AgentIdentity::load(address, None).unwrap(),
+                |frame| {
+                    if let Some(frame) = frame {
+                        let _ = updates.send(frame);
+                    }
+                },
+                || stop_client.load(Ordering::SeqCst),
+                |_| {},
+                &requests,
+            )
+            .unwrap();
+        });
+        let first = frames
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "initial frame: {error}; Observe calls: {}",
+                    observes.load(Ordering::SeqCst)
+                )
+            });
+        assert_eq!(first.0.turn, 1);
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(
+            observes.load(Ordering::SeqCst) <= 2,
+            "steady state must not poll Observe"
+        );
+        revision.store(2, Ordering::SeqCst);
+        subscribers.lock().unwrap()[0]
+            .try_send(Ok(protobuf::GameChange { revision: 2 }))
+            .unwrap();
+        let second = frames.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(second.0.turn, 2);
+        std::thread::sleep(Duration::from_millis(350));
+        second.1.send(0).unwrap();
+        actions.recv_timeout(Duration::from_secs(3)).unwrap();
+        stopped.store(true, Ordering::SeqCst);
+        client.join().unwrap();
+        shutdown.send(()).unwrap();
         server.join().unwrap();
     }
 }

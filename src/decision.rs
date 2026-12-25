@@ -2,140 +2,20 @@ mod body;
 mod json;
 mod studio;
 
-use std::io::{self, IsTerminal, Write};
-use std::thread;
-use std::time::{Duration, Instant};
-
 use body::choice_body;
 use gallean_agent::protocol::Command;
 use studio::{ask_decision, redact};
-use uuid::Uuid;
 
-use crate::client::{AgentIdentity, GameSession};
-use crate::tui::{
+pub(crate) fn redact_secret(text: &str) -> String {
+    redact(text)
+}
+
+use crate::app::{
     decision_action_prompt, decision_kind_prompt, DECISION_INSTRUCTIONS, KIND_INSTRUCTIONS,
 };
 
-pub fn run(
-    identity: AgentIdentity,
-    model: &str,
-    pairing_notice: impl Fn(&str),
-) -> Result<(), studio::DecisionError> {
-    let pairing_notice = &pairing_notice as &dyn Fn(&str);
-    let mut session = GameSession::new(identity, pairing_notice);
-    let memory = gallean_agent::memory::SessionMemory::open_default()?;
-    let mut skipped = None;
-    let mut hold: Option<(gallean_agent::protocol::ActRequest, Instant)> = None;
-    loop {
-        let result = session.request(gallean_agent::protobuf::observe(true, skipped));
-        let ready = match result {
-            Ok(result) => result,
-            Err(error) => {
-                tracing::debug!(%error, "waiting for the game server");
-                thread::sleep(Duration::from_millis(350));
-                continue;
-            }
-        };
-        if ready.status != "ready" {
-            thread::sleep(Duration::from_millis(350));
-            continue;
-        }
-        let Some(nonce) = ready.nonce else {
-            thread::sleep(Duration::from_millis(350));
-            continue;
-        };
-        let Some(snapshot) = ready.snapshot else {
-            thread::sleep(Duration::from_millis(350));
-            continue;
-        };
-        if skipped == Some(nonce)
-            || hold
-                .as_ref()
-                .is_some_and(|(previous, until)| previous == &snapshot && Instant::now() < *until)
-        {
-            thread::sleep(Duration::from_millis(350));
-            continue;
-        }
-        hold = None;
-
-        let play_id = ready.play_id;
-        let history = match play_id.as_ref().map(Uuid::to_string).as_deref() {
-            Some(id) => memory.recent(id, 40).unwrap_or_else(|error| {
-                tracing::warn!(%error, "could not read the session memory");
-                Vec::new()
-            }),
-            None => Vec::new(),
-        };
-        let details = session
-            .request(gallean_agent::protobuf::inspect(
-                gallean_agent::protobuf::InspectTarget::All,
-            ))
-            .ok()
-            .filter(|result| result.status == "ready")
-            .map(|result| result.inspected)
-            .unwrap_or_default();
-        let Some((index, inputs)) = choose_command(model, &snapshot, &details, &history)? else {
-            skipped = Some(nonce);
-            continue;
-        };
-        let action = snapshot
-            .commands
-            .get(usize::from(index))
-            .map(|command| command.to_string())
-            .unwrap_or_default();
-        tracing::info!(index, %action, "decision");
-        if let Err(error) = session.request(gallean_agent::protobuf::act(nonce, index)) {
-            tracing::warn!(%error, "command rejected");
-        } else {
-            if let Some(id) = play_id {
-                let action_line = format!(
-                    "{index}. {}",
-                    crate::tui::command_line(
-                        snapshot.commands.get(usize::from(index)).unwrap(),
-                        &snapshot
-                    )
-                );
-                if let Err(error) =
-                    memory.record(&id.to_string(), snapshot.turn, &inputs, &action_line)
-                {
-                    tracing::warn!(%error, "could not store the decision");
-                }
-            }
-            hold = Some((snapshot, Instant::now() + Duration::from_secs(2)));
-        }
-    }
-}
-
-fn approve_on_console(prompt: &str) -> Result<bool, studio::DecisionError> {
-    let mut stdout = io::stdout();
-    writeln!(stdout, "\n{prompt}")?;
-    if !io::stdin().is_terminal() {
-        writeln!(
-            stdout,
-            "Decision prompt skipped because stdin is not a terminal."
-        )?;
-        stdout.flush()?;
-        return Ok(false);
-    }
-    write!(stdout, "\nSend this prompt to the model? [y/N] ")?;
-    stdout.flush()?;
-    let mut line = String::new();
-    if io::stdin().read_line(&mut line)? == 0 {
-        writeln!(stdout)?;
-        return Ok(false);
-    }
-    Ok(approved(&line))
-}
-
-pub(crate) fn approved(answer: &str) -> bool {
-    matches!(
-        answer.trim().to_lowercase().as_str(),
-        "y" | "yes" | "д" | "да"
-    )
-}
-
 fn screen_state(prompt: &str) -> &str {
-    let marker = ["\nActions:", "\nKinds:"]
+    let marker = ["\n## Actions\n", "\n## Kinds\n"]
         .into_iter()
         .filter_map(|marker| prompt.rfind(marker))
         .max();
@@ -159,7 +39,7 @@ pub(crate) fn group_actions(request: &gallean_agent::protocol::ActRequest) -> Ve
             break;
         };
         let (id, blurb) = kind_of(command);
-        let line = crate::tui::command_line(command, request);
+        let line = crate::app::command_line(command, request);
         if let Some(group) = groups.iter_mut().find(|group| group.id == id) {
             group.indexes.push(index);
             group.lines.push(line);
@@ -262,54 +142,86 @@ fn command_fact(command: &Command) -> Option<String> {
     }
 }
 
-fn choose_command(
+pub(crate) struct ModelQuestion {
+    pub prompt: String,
+    pub body: String,
+    pub question: &'static str,
+}
+
+pub(crate) struct ActionChoice {
+    pub question: ModelQuestion,
+    pub indexes: Vec<u16>,
+}
+
+pub(crate) enum NextQuestion {
+    Kind {
+        question: ModelQuestion,
+        group_ids: Vec<String>,
+    },
+    Action(ActionChoice),
+    None,
+}
+
+pub(crate) fn next_question(
     model: &str,
     snapshot: &gallean_agent::protocol::ActRequest,
     details: &[gallean_agent::protocol::Inspected],
     history: &[gallean_agent::memory::TurnNote],
-) -> Result<Option<(u16, String)>, studio::DecisionError> {
+) -> Result<NextQuestion, studio::DecisionError> {
     let groups = group_actions(snapshot);
     if groups.is_empty() {
-        tracing::warn!("no legal actions to choose");
-        return Ok(None);
+        return Ok(NextQuestion::None);
     }
-    let mut inputs = String::new();
-    let chosen = if groups.len() == 1 {
-        0
-    } else {
-        let options: Vec<(String, String)> = groups
-            .iter()
-            .map(|group| (group.id.to_owned(), kind_description(group)))
-            .collect();
-        let prompt = decision_kind_prompt(snapshot, history, &options);
-        let state = screen_state(&prompt);
-        let body = match choice_body(model, state, "kind", KIND_INSTRUCTIONS, &options) {
-            Ok(body) => body,
-            Err(error) => {
-                tracing::warn!(%error, "decision model failed");
-                return Ok(None);
-            }
-        };
-        if !approve_on_console(&prompt)? {
-            return Ok(None);
-        }
-        inputs = prompt;
-        match ask_decision(&body, "kind") {
-            Ok(reply) => match groups.iter().position(|group| group.id == reply.trim()) {
-                Some(index) => index,
-                None => {
-                    tracing::warn!(%reply, "the model did not choose an action kind");
-                    return Ok(None);
-                }
-            },
-            Err(error) => {
-                let error = redact(&error.to_string());
-                tracing::warn!(%error, "decision model failed");
-                return Ok(None);
-            }
-        }
+    if groups.len() == 1 {
+        return Ok(NextQuestion::Action(action_choice(
+            model, snapshot, details, history, &groups[0],
+        )?));
+    }
+    let options: Vec<(String, String)> = groups
+        .iter()
+        .map(|group| (group.id.to_owned(), kind_description(group)))
+        .collect();
+    let prompt = decision_kind_prompt(snapshot, history, &options);
+    let body = choice_body(
+        model,
+        screen_state(&prompt),
+        "kind",
+        KIND_INSTRUCTIONS,
+        &options,
+    )?;
+    Ok(NextQuestion::Kind {
+        question: ModelQuestion {
+            prompt,
+            body,
+            question: "kind",
+        },
+        group_ids: options.into_iter().map(|(id, _)| id).collect(),
+    })
+}
+
+pub(crate) fn action_question_for(
+    model: &str,
+    snapshot: &gallean_agent::protocol::ActRequest,
+    details: &[gallean_agent::protocol::Inspected],
+    history: &[gallean_agent::memory::TurnNote],
+    group_id: &str,
+) -> Result<Option<ActionChoice>, studio::DecisionError> {
+    let groups = group_actions(snapshot);
+    let Some(group) = groups.iter().find(|group| group.id == group_id) else {
+        return Ok(None);
     };
-    let group = &groups[chosen];
+    Ok(Some(action_choice(
+        model, snapshot, details, history, group,
+    )?))
+}
+
+fn action_choice(
+    model: &str,
+    snapshot: &gallean_agent::protocol::ActRequest,
+    details: &[gallean_agent::protocol::Inspected],
+    history: &[gallean_agent::memory::TurnNote],
+    group: &ActionGroup,
+) -> Result<ActionChoice, studio::DecisionError> {
     let actions: Vec<(u16, String)> = group
         .indexes
         .iter()
@@ -330,43 +242,36 @@ fn choose_command(
         .iter()
         .map(|(index, line)| (index.to_string(), line.clone()))
         .collect();
-    let body = match choice_body(
+    let body = choice_body(
         model,
         screen_state(&prompt),
         "action",
         DECISION_INSTRUCTIONS,
         &options,
-    ) {
-        Ok(body) => body,
-        Err(error) => {
-            tracing::warn!(%error, "decision model failed");
-            return Ok(None);
-        }
-    };
-    if !approve_on_console(&prompt)? {
-        return Ok(None);
-    }
-    if !inputs.is_empty() {
-        inputs.push_str("\n\n");
-    }
-    inputs.push_str(&prompt);
-    match ask_decision(&body, "action") {
-        Ok(reply) => {
-            let count = snapshot.commands.len();
-            match parse_choice(&reply, count).filter(|index| group.indexes.contains(index)) {
-                Some(index) => Ok(Some((index, inputs))),
-                None => {
-                    tracing::warn!(%reply, "the model did not choose an action number");
-                    Ok(None)
-                }
-            }
-        }
-        Err(error) => {
-            let error = redact(&error.to_string());
-            tracing::warn!(%error, "decision model failed");
-            Ok(None)
-        }
-    }
+    )?;
+    Ok(ActionChoice {
+        question: ModelQuestion {
+            prompt,
+            body,
+            question: "action",
+        },
+        indexes: group.indexes.clone(),
+    })
+}
+
+pub(crate) fn ask_model(body: &str, question: &str) -> Result<String, studio::DecisionError> {
+    ask_decision(body, question)
+}
+
+pub(crate) use studio::{ask_chat, ChatMessage, MAX_CHAT_MESSAGE_CHARS, MAX_CHAT_TURNS};
+
+pub(crate) fn match_kind(reply: &str, group_ids: &[String]) -> Option<usize> {
+    let reply = reply.trim();
+    group_ids.iter().position(|id| id == reply)
+}
+
+pub(crate) fn match_action(reply: &str, command_count: usize, indexes: &[u16]) -> Option<u16> {
+    parse_choice(reply, command_count).filter(|index| indexes.contains(index))
 }
 
 pub(crate) fn parse_choice(text: &str, count: usize) -> Option<u16> {
@@ -405,15 +310,6 @@ mod tests {
     }
 
     #[test]
-    fn approval_accepts_yes_in_either_language() {
-        assert!(approved("y"));
-        assert!(approved("Yes"));
-        assert!(approved(" да "));
-        assert!(!approved("n"));
-        assert!(!approved(""));
-    }
-
-    #[test]
     fn decision_body_is_an_ordered_choice_for_the_catalog_model() {
         let actions: Vec<String> = (0..11).map(|index| format!("move {index}")).collect();
         let body = decision_body("jaredpalmer/kev-9b", "gold 3", &actions).unwrap();
@@ -440,7 +336,7 @@ mod tests {
                 .and_then(|questions| questions.get("action"))
                 .and_then(|action| action.get("instructions"))
                 .and_then(Json::as_str),
-            Some(crate::tui::DECISION_INSTRUCTIONS)
+            Some(crate::app::DECISION_INSTRUCTIONS)
         );
         assert!(body.contains("\"10\":\"move 10\""));
         let two = body.find("\"2\":\"move 2\"").unwrap();
@@ -512,12 +408,12 @@ mod tests {
 
     #[test]
     fn screen_state_drops_the_printed_action_list() {
-        assert_eq!(screen_state("screen\n\nActions:\n0. end turn"), "screen");
+        assert_eq!(screen_state("screen\n\n## Actions\n0. end turn"), "screen");
         assert_eq!(
-            screen_state("note\nActions:\nstill screen\n\nActions:\n0. end turn"),
-            "note\nActions:\nstill screen"
+            screen_state("note\n## Actions\nstill screen\n\n## Actions\n0. end turn"),
+            "note\n## Actions\nstill screen"
         );
-        assert_eq!(screen_state("screen\n\nKinds:\nmove. Move."), "screen");
+        assert_eq!(screen_state("screen\n\n## Kinds\nmove. Move."), "screen");
     }
 
     #[test]

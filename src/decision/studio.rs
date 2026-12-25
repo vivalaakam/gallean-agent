@@ -42,6 +42,98 @@ pub(super) fn ask_decision(body: &str, question: &str) -> Result<String, Decisio
     decision_answer(&response, question)
 }
 
+pub(crate) struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+const CHAT_PATH: &str = "/v1/chat/completions";
+pub(crate) const MAX_CHAT_MESSAGE_CHARS: usize = 16_000;
+pub(crate) const MAX_CHAT_TURNS: usize = 40;
+
+pub(crate) fn ask_chat(messages: &[ChatMessage]) -> Result<String, DecisionError> {
+    let body = chat_body(messages)?;
+    let base = studio_base();
+    let (host, port) = parse_studio_http(&base)?;
+    let token = studio_token()?;
+    if !token_is_safe(&token) {
+        return Err(DecisionError::Step(String::from(
+            "the Studio token cannot be sent as an HTTP header",
+        )));
+    }
+    let response = post_studio(&base, &host, port, &token, "Unsloth chat", CHAT_PATH, &body)?;
+    chat_reply(&response)
+}
+
+pub(super) fn chat_body(messages: &[ChatMessage]) -> Result<String, DecisionError> {
+    if messages.is_empty() {
+        return Err(DecisionError::Step(String::from(
+            "the chat has no messages",
+        )));
+    }
+    if messages.len() > MAX_CHAT_TURNS {
+        return Err(DecisionError::Step(format!(
+            "the chat is longer than {MAX_CHAT_TURNS} messages"
+        )));
+    }
+    let mut turns = Vec::with_capacity(messages.len());
+    for message in messages {
+        if !matches!(message.role.as_str(), "user" | "assistant" | "system") {
+            return Err(DecisionError::Step(String::from(
+                "a chat message has an unknown role",
+            )));
+        }
+        if message.content.trim().is_empty() {
+            return Err(DecisionError::Step(String::from("a chat message is empty")));
+        }
+        if message.content.chars().count() > MAX_CHAT_MESSAGE_CHARS {
+            return Err(DecisionError::Step(format!(
+                "a chat message is longer than {MAX_CHAT_MESSAGE_CHARS} characters"
+            )));
+        }
+        turns.push(serde_json::json!({
+            "role": message.role,
+            "content": message.content,
+        }));
+    }
+    Ok(serde_json::json!({
+        "model": "default",
+        "messages": turns,
+        "stream": false,
+        "enable_tools": false,
+    })
+    .to_string())
+}
+
+pub(super) fn chat_reply(body: &str) -> Result<String, DecisionError> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| DecisionError::Step(String::from("Unsloth chat returned invalid JSON")))?;
+    let message = value
+        .pointer("/choices/0/message")
+        .ok_or_else(|| DecisionError::Step(String::from("Unsloth chat returned no reply")))?;
+    let content = match message.get("content") {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        _ => String::new(),
+    };
+    let text = if content.trim().is_empty() {
+        message
+            .get("reasoning_content")
+            .or_else(|| message.get("reasoning"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_owned()
+    } else {
+        content
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(DecisionError::Step(String::from(
+            "Unsloth chat returned no reply",
+        )));
+    }
+    Ok(text.to_owned())
+}
+
 pub(super) fn studio_base() -> String {
     std::env::var("UNSLOTH_STUDIO_URL")
         .ok()
@@ -208,19 +300,42 @@ pub(super) fn post_decision(
     token: &str,
     body: &str,
 ) -> Result<String, DecisionError> {
+    post_studio(
+        base,
+        host,
+        port,
+        token,
+        "Decision API",
+        "/v1/systemone",
+        body,
+    )
+}
+
+fn post_studio(
+    base: &str,
+    host: &str,
+    port: u16,
+    token: &str,
+    what: &str,
+    path: &str,
+    body: &str,
+) -> Result<String, DecisionError> {
+    if !path.starts_with('/') || path.contains([' ', '\r', '\n']) {
+        return Err(DecisionError::Step(String::from("bad Studio path")));
+    }
     let host_header = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     };
     let mut request = format!(
-        "POST /v1/systemone HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     request.push_str(body);
     let mut stream = TcpStream::connect((host, port)).map_err(|error| {
         DecisionError::Step(format!(
-            "could not reach the Decision API at {}: {error}",
+            "could not reach the {what} at {}: {error}",
             redact(base)
         ))
     })?;
@@ -228,14 +343,22 @@ pub(super) fn post_decision(
     stream.set_write_timeout(Some(Duration::from_secs(60)))?;
     stream.write_all(request.as_bytes())?;
     drop(request);
-    let (status, response) = read_http_response(&mut stream)?;
+    let (status, response) =
+        read_http_response(&mut stream).map_err(|error| relabel(error, what))?;
     if !(200..300).contains(&status) {
         return Err(DecisionError::Step(format!(
-            "Decision API HTTP {status}: {}",
+            "{what} HTTP {status}: {}",
             api_message(&response)
         )));
     }
     Ok(response)
+}
+
+fn relabel(error: DecisionError, what: &str) -> DecisionError {
+    match error {
+        DecisionError::Step(text) => DecisionError::Step(text.replace("Decision API", what)),
+        other => other,
+    }
 }
 
 pub(super) fn read_http_response(stream: &mut TcpStream) -> Result<(u16, String), DecisionError> {
@@ -491,4 +614,49 @@ pub(super) fn jwt_len(text: &str) -> Option<usize> {
         break;
     }
     (dots == 2 && segment > 0).then_some(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{chat_body, chat_reply, ChatMessage};
+
+    fn user(content: &str) -> ChatMessage {
+        ChatMessage {
+            role: "user".to_owned(),
+            content: content.to_owned(),
+        }
+    }
+
+    #[test]
+    fn chat_body_uses_the_loaded_model_and_disables_tools() {
+        let body = chat_body(&[user("say \"hi\"\nnext")]).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["model"], "default");
+        assert_eq!(value["stream"], false);
+        assert_eq!(value["enable_tools"], false);
+        assert_eq!(value["messages"][0]["role"], "user");
+        assert_eq!(value["messages"][0]["content"], "say \"hi\"\nnext");
+    }
+
+    #[test]
+    fn chat_reply_reads_the_assistant_text() {
+        let text =
+            chat_reply(r#"{"choices":[{"message":{"role":"assistant","content":" hello "}}]}"#)
+                .unwrap();
+        assert_eq!(text, "hello");
+    }
+
+    #[test]
+    fn chat_reply_uses_reasoning_when_the_answer_is_empty() {
+        let text = chat_reply(
+            r#"{"choices":[{"message":{"content":"","reasoning_content":" thought "}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(text, "thought");
+    }
+
+    #[test]
+    fn chat_reply_rejects_an_empty_choice() {
+        assert!(chat_reply(r#"{"choices":[]}"#).is_err());
+    }
 }
