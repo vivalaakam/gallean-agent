@@ -104,15 +104,17 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
         tracing::info!(%address, autoplay, "connecting to the game");
         if autoplay {
+            let (_inspect_tx, inspect) = std::sync::mpsc::channel::<client::InspectRequest>();
             client::play(
                 identity,
-                |request| {
+                |request, _service| {
                     let index = gallean_agent::policy::choose(&request).ok()?;
                     tracing::info!(index, action = %request.commands[usize::from(index)], "chosen");
                     Some(index)
                 },
                 || false,
                 show_pairing_notice,
+                &inspect,
             )?;
         } else {
             client::watch(

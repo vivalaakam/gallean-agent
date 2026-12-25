@@ -1,0 +1,16 @@
+# {{name}}
+
+{{#if category}}*{{category}}*{{/if}}
+{{#if description}}
+
+{{description}}
+{{/if}}
+{{#if details}}
+
+{{#each details}}- {{this}}
+{{/each}}
+{{/if}}
+{{#if place}}
+
+_place: {{place}}_
+{{/if}}

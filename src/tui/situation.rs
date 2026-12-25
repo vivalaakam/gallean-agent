@@ -1,7 +1,11 @@
+use std::collections::HashMap;
+
 use gallean_agent::protocol::{
     formation_slot, ActRequest, BattleUnitView, CityView, Command, MapGoalView, MapObjectView,
     Phase, RuinView, StackView, TurnIncomeView, UnitView,
 };
+
+use super::detail::DetailRef;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SituationTab {
@@ -242,9 +246,6 @@ pub(super) fn situation_for(request: &ActRequest, view: SituationView) -> String
                 cities.sort_by_key(|city| !city.own);
                 for city in cities {
                     lines.push(city_line(city));
-                    if city.own {
-                        lines.extend(city.units.iter().map(unit_line));
-                    }
                 }
             }
             if view.sites {
@@ -293,15 +294,8 @@ pub(super) fn situation_for(request: &ActRequest, view: SituationView) -> String
             }
         }
         Phase::Battle if view.battle => {
-            if let Some(unit) = request.battle_unit {
-                if let Some(view) = request.battle_units.iter().find(|view| view.id == unit) {
-                    lines.push(format!(
-                        "current unit {unit} at {}",
-                        battle_position(view.line, view.flank)
-                    ));
-                } else {
-                    lines.push(format!("current unit {unit}"));
-                }
+            if let Some(line) = current_unit_line(request) {
+                lines.push(line);
             }
             lines.extend(
                 request
@@ -454,4 +448,63 @@ pub(super) fn battle_line(unit: &BattleUnitView) -> String {
 
 pub(super) fn battle_position(line: i32, flank: i32) -> String {
     formation_slot(line, flank)
+}
+
+pub(super) fn current_unit_line(request: &ActRequest) -> Option<String> {
+    let unit = request.battle_unit?;
+    Some(
+        match request.battle_units.iter().find(|view| view.id == unit) {
+            Some(view) => format!(
+                "current unit {unit} at {}",
+                battle_position(view.line, view.flank)
+            ),
+            None => format!("current unit {unit}"),
+        },
+    )
+}
+
+pub(super) fn wrapped_lines(
+    text: &str,
+    width: usize,
+    index: &HashMap<String, DetailRef>,
+) -> Vec<(String, Option<DetailRef>)> {
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let detail = index.get(line).cloned();
+        for part in wrap_line(line, width.max(1)) {
+            lines.push((part, detail.clone()));
+        }
+    }
+    lines
+}
+
+fn wrap_line(line: &str, width: usize) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= width {
+        return vec![line.to_owned()];
+    }
+    let mut parts = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        if chars.len() - start <= width {
+            parts.push(chars[start..].iter().collect());
+            break;
+        }
+        let end = start + width;
+        match chars[start..end].iter().rposition(|ch| *ch == ' ') {
+            Some(offset) if offset > 0 => {
+                let break_at = start + offset;
+                parts.push(chars[start..break_at].iter().collect());
+                start = break_at + 1;
+                while start < chars.len() && chars[start] == ' ' {
+                    start += 1;
+                }
+            }
+            _ => {
+                parts.push(chars[start..end].iter().collect());
+                start = end;
+            }
+        }
+    }
+    parts
 }

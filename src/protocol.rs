@@ -346,7 +346,7 @@ pub enum Command {
         line: u8,
         flank: u8,
     },
-    PlaceUnit {
+    SwapUnit {
         unit: String,
         title: String,
         group: UnitGroup,
@@ -360,6 +360,16 @@ pub enum Command {
         target: UnitGroup,
         line: u8,
         flank: u8,
+    },
+    TransferItem {
+        item: String,
+        title: String,
+        source: UnitGroup,
+        target: UnitGroup,
+    },
+    TransferInventory {
+        source: UnitGroup,
+        target: UnitGroup,
     },
     HireMercenary {
         stack: String,
@@ -511,7 +521,7 @@ impl std::fmt::Display for Command {
                 "hire {title} ({unit}) into city {city} at {} for {cost}",
                 formation_slot(i32::from(*line), i32::from(*flank))
             ),
-            Command::PlaceUnit {
+            Command::SwapUnit {
                 unit,
                 title,
                 group,
@@ -519,7 +529,7 @@ impl std::fmt::Display for Command {
                 flank,
             } => write!(
                 formatter,
-                "place {title} ({unit}) in {group} at {}",
+                "swap {title} ({unit}) in {group} at {}",
                 formation_slot(i32::from(*line), i32::from(*flank))
             ),
             Command::TransferUnit {
@@ -534,6 +544,18 @@ impl std::fmt::Display for Command {
                 "transfer {title} ({unit}) from {source} to {target} at {}",
                 formation_slot(i32::from(*line), i32::from(*flank))
             ),
+            Command::TransferItem {
+                item,
+                title,
+                source,
+                target,
+            } => write!(
+                formatter,
+                "transfer {title} ({item}) from {source} to {target}"
+            ),
+            Command::TransferInventory { source, target } => {
+                write!(formatter, "transfer all items from {source} to {target}")
+            }
             Command::HireMercenary {
                 stack,
                 site,
@@ -610,7 +632,7 @@ impl std::fmt::Display for Command {
     }
 }
 
-pub const VERSION: u16 = 15;
+pub const VERSION: u16 = 17;
 
 pub fn formation_slot(line: i32, flank: i32) -> String {
     let row = match line {
@@ -681,7 +703,7 @@ mod tests {
             "hire Soldier (soldier) into city c at back bottom for 100 gold"
         );
         assert_eq!(
-            Command::PlaceUnit {
+            Command::SwapUnit {
                 unit: "u".into(),
                 title: "Soldier".into(),
                 group: UnitGroup::Stack("s".into()),
@@ -689,7 +711,7 @@ mod tests {
                 flank: 2,
             }
             .to_string(),
-            "place Soldier (u) in stack s at front top"
+            "swap Soldier (u) in stack s at front top"
         );
         assert_eq!(
             Command::HireLeader {

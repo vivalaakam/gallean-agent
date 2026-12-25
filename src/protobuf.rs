@@ -479,20 +479,18 @@ impl TryFrom<Command> for model::Command {
                     flank: u8::try_from(args.flank)
                         .map_err(|_| fail("numeric field out of range"))?,
                 },
-                (Ok(CommandKind::PlaceUnit), Some(Parameters::PlaceUnit(args))) => {
-                    Self::PlaceUnit {
-                        unit: checked_string(args.unit)?,
-                        title: checked_string(args.title)?,
-                        group: args
-                            .group
-                            .ok_or_else(|| fail("missing unit_group"))?
-                            .try_into()?,
-                        line: u8::try_from(args.line)
-                            .map_err(|_| fail("numeric field out of range"))?,
-                        flank: u8::try_from(args.flank)
-                            .map_err(|_| fail("numeric field out of range"))?,
-                    }
-                }
+                (Ok(CommandKind::SwapUnit), Some(Parameters::SwapUnit(args))) => Self::SwapUnit {
+                    unit: checked_string(args.unit)?,
+                    title: checked_string(args.title)?,
+                    group: args
+                        .group
+                        .ok_or_else(|| fail("missing unit_group"))?
+                        .try_into()?,
+                    line: u8::try_from(args.line)
+                        .map_err(|_| fail("numeric field out of range"))?,
+                    flank: u8::try_from(args.flank)
+                        .map_err(|_| fail("numeric field out of range"))?,
+                },
                 (Ok(CommandKind::TransferUnit), Some(Parameters::TransferUnit(args))) => {
                     Self::TransferUnit {
                         unit: checked_string(args.unit)?,
@@ -509,6 +507,32 @@ impl TryFrom<Command> for model::Command {
                             .map_err(|_| fail("numeric field out of range"))?,
                         flank: u8::try_from(args.flank)
                             .map_err(|_| fail("numeric field out of range"))?,
+                    }
+                }
+                (Ok(CommandKind::TransferItem), Some(Parameters::TransferItem(args))) => {
+                    Self::TransferItem {
+                        item: checked_string(args.item)?,
+                        title: checked_string(args.title)?,
+                        source: args
+                            .source
+                            .ok_or_else(|| fail("missing unit_group"))?
+                            .try_into()?,
+                        target: args
+                            .target
+                            .ok_or_else(|| fail("missing unit_group"))?
+                            .try_into()?,
+                    }
+                }
+                (Ok(CommandKind::TransferInventory), Some(Parameters::TransferInventory(args))) => {
+                    Self::TransferInventory {
+                        source: args
+                            .source
+                            .ok_or_else(|| fail("missing unit_group"))?
+                            .try_into()?,
+                        target: args
+                            .target
+                            .ok_or_else(|| fail("missing unit_group"))?
+                            .try_into()?,
                     }
                 }
                 (Ok(CommandKind::HireMercenary), Some(Parameters::HireMercenary(args))) => {
@@ -634,6 +658,16 @@ pub fn decode_result(result: ControlResult) -> ProtocolResult<model::ToolResult>
             id: card.id,
             text: card.text,
         }))
+        .chain(result.stacks.into_iter().map(|card| model::Inspected {
+            kind: "stack".into(),
+            id: card.id,
+            text: card.text,
+        }))
+        .chain(result.cities.into_iter().map(|card| model::Inspected {
+            kind: "city".into(),
+            id: card.id,
+            text: card.text,
+        }))
         .collect();
     Ok(model::ToolResult {
         status: status
@@ -674,6 +708,30 @@ pub fn act(nonce: u64, command: u16) -> ControlCommand {
             command: Some(u32::from(command)),
             ..Default::default()
         }),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InspectTarget {
+    All,
+    Unit(String),
+    Item(String),
+    Stack(String),
+    City(String),
+}
+
+pub fn inspect(target: InspectTarget) -> ControlCommand {
+    let mut arguments = ControlArguments::default();
+    match target {
+        InspectTarget::All => {}
+        InspectTarget::Unit(unit) => arguments.unit = Some(unit),
+        InspectTarget::Item(item) => arguments.item = Some(item),
+        InspectTarget::Stack(stack) => arguments.stack = Some(stack),
+        InspectTarget::City(city) => arguments.city = Some(city),
+    }
+    ControlCommand {
+        tool: ToolKind::Inspect as i32,
+        arguments: Some(arguments),
     }
 }
 

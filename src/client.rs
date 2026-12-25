@@ -3,12 +3,13 @@ use gallean_agent::utils::hex;
 use sha3::{Digest, Sha3_256};
 use std::cell::{Cell, OnceCell};
 use std::net::SocketAddr;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use gallean_agent::credential::{Credential, CredentialError};
 use gallean_agent::protobuf;
 use gallean_agent::protocol::ActRequest;
+use gallean_agent::protocol::Inspected;
 use gallean_agent::protocol::ToolResult;
 use prost::Message;
 use protobuf::game_control_client::GameControlClient;
@@ -111,11 +112,29 @@ pub fn watch(
     Ok(())
 }
 
+pub struct InspectRequest {
+    pub target: protobuf::InspectTarget,
+    pub reply: Sender<Vec<Inspected>>,
+}
+
+fn service_inspect(connection: &Connection, requests: &Receiver<InspectRequest>) {
+    while let Ok(request) = requests.try_recv() {
+        let cards = connection
+            .call(protobuf::inspect(request.target))
+            .ok()
+            .filter(|result| result.status == "ready")
+            .map(|result| result.inspected)
+            .unwrap_or_default();
+        let _ = request.reply.send(cards);
+    }
+}
+
 pub fn play_shared(
     identity: AgentIdentity,
     mut update: impl FnMut(Option<(ActRequest, Sender<u16>)>),
     stopped: impl Fn() -> bool,
     pairing_notice: impl Fn(&str),
+    inspect: &Receiver<InspectRequest>,
 ) -> Result<(), ClientError> {
     let mut connection = Connection::new(identity, &pairing_notice);
     let mut pending = None;
@@ -153,6 +172,7 @@ pub fn play_shared(
         } else {
             std::thread::sleep(Duration::from_millis(200));
         }
+        service_inspect(&connection, inspect);
     }
     Ok(())
 }
@@ -279,9 +299,10 @@ impl<'a> Connection<'a> {
 
 pub fn play(
     identity: AgentIdentity,
-    mut choose: impl FnMut(ActRequest) -> Option<u16>,
+    mut choose: impl FnMut(ActRequest, &mut dyn FnMut()) -> Option<u16>,
     stopped: impl Fn() -> bool,
     pairing_notice: impl Fn(&str),
+    inspect: &Receiver<InspectRequest>,
 ) -> Result<(), ClientError> {
     let mut connection = Connection::new(identity, &pairing_notice);
 
@@ -299,8 +320,9 @@ pub fn play(
                 None
             }
         };
+        service_inspect(&connection, inspect);
         if let Some(session) = session {
-            let result = play_session(&connection, &session, &mut choose, &stopped);
+            let result = play_session(&connection, &session, &mut choose, &stopped, inspect);
             let _ = connection.call(ControlCommand {
                 tool: ToolKind::ReleaseControl as i32,
                 arguments: Some(ControlArguments {
@@ -321,8 +343,9 @@ pub fn play(
 fn play_session(
     connection: &Connection,
     session: &str,
-    choose: &mut impl FnMut(ActRequest) -> Option<u16>,
+    choose: &mut impl FnMut(ActRequest, &mut dyn FnMut()) -> Option<u16>,
     stopped: &impl Fn() -> bool,
+    inspect: &Receiver<InspectRequest>,
 ) -> Result<(), ClientError> {
     while !stopped() {
         let result = connection.call(ControlCommand {
@@ -339,7 +362,8 @@ fn play_session(
             if let Some(report) = result.report {
                 tracing::info!(%report, "game");
             }
-            let Some(command) = choose(snapshot) else {
+            let Some(command) = choose(snapshot, &mut || service_inspect(connection, inspect))
+            else {
                 break;
             };
             if stopped() {
@@ -357,6 +381,7 @@ fn play_session(
         } else {
             std::thread::sleep(Duration::from_millis(150));
         }
+        service_inspect(connection, inspect);
     }
 
     Ok(())

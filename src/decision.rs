@@ -67,10 +67,9 @@ pub fn run(
             None => Vec::new(),
         };
         let details = session
-            .request(gallean_agent::protobuf::ControlCommand {
-                tool: gallean_agent::protobuf::ToolKind::Inspect as i32,
-                ..Default::default()
-            })
+            .request(gallean_agent::protobuf::inspect(
+                gallean_agent::protobuf::InspectTarget::All,
+            ))
             .ok()
             .filter(|result| result.status == "ready")
             .map(|result| result.inspected)
@@ -200,8 +199,11 @@ fn kind_of(command: &Command) -> (&'static str, &'static str) {
         Command::HireUnit { .. } => ("hire", "Hire a unit into a city."),
         Command::HireMercenary { .. } => ("mercenary", "Hire a mercenary into a stack."),
         Command::HireLeader { .. } => ("hire-leader", "Hire a leader at a city entrance."),
-        Command::PlaceUnit { .. } | Command::TransferUnit { .. } => {
+        Command::SwapUnit { .. } | Command::TransferUnit { .. } => {
             ("arrange", "Place or transfer a unit.")
+        }
+        Command::TransferItem { .. } | Command::TransferInventory { .. } => {
+            ("items", "Transfer items between a city and a stack.")
         }
         Command::UpgradeCity { .. } => ("city", "Upgrade a city."),
         Command::PlantRod { .. } | Command::RemoveRod { .. } => ("rod", "Plant or remove a rod."),

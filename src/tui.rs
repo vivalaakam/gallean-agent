@@ -1,4 +1,6 @@
+mod detail;
 mod log;
+mod markdown;
 mod prompt;
 mod situation;
 
@@ -13,7 +15,7 @@ use std::time::Duration;
 
 use crate::client;
 use crate::sixel;
-use gallean_agent::protocol::{ActRequest, Command, MapObjectView, Phase};
+use gallean_agent::protocol::{ActRequest, Command, Inspected, MapObjectView, Phase};
 use log::LogLayer;
 pub(crate) use prompt::{
     decision_action_prompt, decision_kind_prompt, DECISION_INSTRUCTIONS, KIND_INSTRUCTIONS,
@@ -31,12 +33,19 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
 use tracing_subscriber::prelude::*;
 
+use detail::{command_detail_spans, detail_card, detail_index, DetailCard, DetailRef};
 pub(crate) use situation::command_line;
 use situation::{move_hints, situation_text, SituationTab};
 
 struct Turn {
     request: ActRequest,
     reply: Sender<u16>,
+}
+
+struct PendingInspect {
+    detail: DetailRef,
+    reply: mpsc::Receiver<Vec<Inspected>>,
+    fallback: DetailCard,
 }
 
 #[derive(Clone)]
@@ -82,6 +91,14 @@ struct App {
     situation_tab: SituationTab,
     situation_scroll: u16,
     tab_hits: Vec<(Rect, SituationTab)>,
+    situation_hits: Vec<(Rect, DetailRef)>,
+    command_hits: Vec<(Rect, DetailRef)>,
+    detail_modal: Option<DetailCard>,
+    modal_detail: Option<DetailRef>,
+    modal_scroll: u16,
+    modal_hits: Vec<(Rect, DetailRef)>,
+    pending_inspect: Option<PendingInspect>,
+    inspect: Option<Sender<client::InspectRequest>>,
     suggested: Option<usize>,
     picker: Option<Picker>,
 }
@@ -95,6 +112,14 @@ impl App {
             situation_tab: SituationTab::All,
             situation_scroll: 0,
             tab_hits: Vec::new(),
+            situation_hits: Vec::new(),
+            command_hits: Vec::new(),
+            detail_modal: None,
+            modal_detail: None,
+            modal_scroll: 0,
+            modal_hits: Vec::new(),
+            pending_inspect: None,
+            inspect: None,
             suggested: None,
             picker: None,
         }
@@ -140,6 +165,111 @@ impl App {
             self.situation_tab = tab;
             self.situation_scroll = 0;
         }
+    }
+
+    fn click(&mut self, column: u16, row: u16) {
+        if self.detail_modal.is_some() {
+            let hit = self
+                .modal_hits
+                .iter()
+                .find(|(rect, _)| {
+                    row >= rect.y
+                        && row < rect.y.saturating_add(rect.height.max(1))
+                        && column >= rect.x
+                        && column < rect.x.saturating_add(rect.width)
+                })
+                .map(|(_, detail)| detail.clone());
+            if let Some(detail) = hit {
+                if let Some(turn) = self.current.as_ref() {
+                    let fallback = detail_card(&turn.request, &detail);
+                    self.open_detail(detail, fallback);
+                }
+            } else {
+                self.close_modal();
+            }
+            return;
+        }
+        let hit = self
+            .command_hits
+            .iter()
+            .chain(self.situation_hits.iter())
+            .find(|(rect, _)| {
+                row == rect.y && column >= rect.x && column < rect.x.saturating_add(rect.width)
+            })
+            .map(|(_, unit)| unit.clone());
+        if let Some(unit) = hit {
+            if let Some(turn) = self.current.as_ref() {
+                let fallback = detail_card(&turn.request, &unit);
+                self.open_detail(unit, fallback);
+            }
+            return;
+        }
+        self.click_situation_tab(column, row);
+    }
+
+    fn open_detail(&mut self, detail: DetailRef, fallback: DetailCard) {
+        self.modal_detail = Some(detail.clone());
+        self.detail_modal = Some(fallback.clone());
+        self.modal_scroll = 0;
+        self.modal_hits.clear();
+        self.pending_inspect = None;
+        if let Some(tx) = &self.inspect {
+            let (reply, pending) = mpsc::channel();
+            let request = client::InspectRequest {
+                target: detail.inspect_target(),
+                reply,
+            };
+            if tx.send(request).is_ok() {
+                self.pending_inspect = Some(PendingInspect {
+                    detail,
+                    reply: pending,
+                    fallback,
+                });
+            }
+        }
+    }
+
+    fn poll_inspect(&mut self) {
+        let Some(pending) = self.pending_inspect.as_ref() else {
+            return;
+        };
+        match pending.reply.try_recv() {
+            Ok(cards) => {
+                let pending = self.pending_inspect.take().expect("pending inspect");
+                if self.detail_modal.is_some()
+                    && self.modal_detail.as_ref() == Some(&pending.detail)
+                {
+                    let kind = detail_kind(&pending.detail);
+                    self.detail_modal = Some(inspected_card(pending.fallback, &cards, kind));
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_inspect = None;
+            }
+        }
+    }
+
+    fn scroll_modal(&mut self, delta: isize) -> bool {
+        if self.detail_modal.is_none() {
+            return false;
+        }
+        self.modal_scroll = if delta < 0 {
+            self.modal_scroll
+                .saturating_sub(u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX))
+        } else {
+            self.modal_scroll
+                .saturating_add(u16::try_from(delta).unwrap_or(u16::MAX))
+        };
+        true
+    }
+
+    fn close_modal(&mut self) -> bool {
+        self.pending_inspect = None;
+        self.modal_detail = None;
+        self.modal_scroll = 0;
+        self.modal_hits.clear();
+        self.detail_modal.take().is_some()
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -286,6 +416,14 @@ impl App {
     }
 
     fn show(&mut self, turn: Option<Turn>, suggested: Option<usize>) {
+        let changed = self.current.as_ref().map(|turn| turn_key(&turn.request))
+            != turn.as_ref().map(|turn| turn_key(&turn.request));
+        if changed {
+            self.pending_inspect = None;
+            self.modal_detail = None;
+            self.modal_scroll = 0;
+            self.detail_modal = None;
+        }
         self.picker = None;
         self.suggested = suggested.filter(|_| turn.is_some());
         self.current = turn;
@@ -350,7 +488,41 @@ impl App {
             self.selected = 0;
             self.picker = None;
             self.suggested = None;
+            self.pending_inspect = None;
+            self.modal_detail = None;
+            self.modal_scroll = 0;
+            self.detail_modal = None;
         }
+    }
+}
+
+fn turn_key(request: &ActRequest) -> (i32, i32, Phase) {
+    (request.player_id, request.turn, request.phase)
+}
+
+fn inspected_card(fallback: DetailCard, cards: &[Inspected], kind: &str) -> DetailCard {
+    let Some(card) = cards
+        .iter()
+        .find(|card| card.kind == kind && !card.text.is_empty())
+    else {
+        return fallback;
+    };
+    if kind == "item" {
+        return detail::item_markdown_card(fallback, &card.text);
+    }
+    DetailCard {
+        title: fallback.title,
+        lines: card.text.lines().map(str::to_owned).collect(),
+        markdown: false,
+    }
+}
+
+fn detail_kind(detail: &DetailRef) -> &'static str {
+    match detail {
+        DetailRef::WorldUnit(_) | DetailRef::BattleUnit(_) => "unit",
+        DetailRef::Stack(_) => "stack",
+        DetailRef::City(_) => "city",
+        DetailRef::Item(_) => "item",
     }
 }
 
@@ -465,6 +637,7 @@ pub fn run(identity: client::AgentIdentity, autoplay: bool, show_map: bool) -> i
         .init();
 
     let (tx, rx) = mpsc::channel();
+    let (inspect_tx, inspect_jobs) = mpsc::channel::<client::InspectRequest>();
     let stopped = Arc::new(AtomicBool::new(false));
     let worker_stopped = Arc::clone(&stopped);
     let address = identity.address.to_string();
@@ -478,10 +651,11 @@ pub fn run(identity: client::AgentIdentity, autoplay: bool, show_map: bool) -> i
         let result = if autoplay {
             client::play(
                 identity,
-                |request| {
+                |request, service| {
                     let (reply, selection) = mpsc::channel();
                     tx.send(Some(Turn { request, reply })).ok()?;
                     loop {
+                        service();
                         match selection.recv_timeout(Duration::from_millis(100)) {
                             Ok(index) => return Some(index),
                             Err(mpsc::RecvTimeoutError::Timeout) if !is_stopped() => {}
@@ -491,6 +665,7 @@ pub fn run(identity: client::AgentIdentity, autoplay: bool, show_map: bool) -> i
                 },
                 is_stopped,
                 show_notice,
+                &inspect_jobs,
             )
         } else {
             client::play_shared(
@@ -500,6 +675,7 @@ pub fn run(identity: client::AgentIdentity, autoplay: bool, show_map: bool) -> i
                 },
                 is_stopped,
                 show_notice,
+                &inspect_jobs,
             )
         };
         if let Err(error) = result {
@@ -508,6 +684,7 @@ pub fn run(identity: client::AgentIdentity, autoplay: bool, show_map: bool) -> i
     });
     tracing::info!(%address, "connecting to the game");
     let mut app = App::new();
+    app.inspect = Some(inspect_tx);
     let mut show_map = show_map;
     let mut last_map_key: Option<u64> = None;
     let result = ratatui::run(|terminal| -> io::Result<()> {
@@ -527,6 +704,7 @@ pub fn run(identity: client::AgentIdentity, autoplay: bool, show_map: bool) -> i
                         app.show(turn, suggested);
                     }
                 }
+                app.poll_inspect();
                 let log = lines
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -559,8 +737,17 @@ pub fn run(identity: client::AgentIdentity, autoplay: bool, show_map: bool) -> i
                 let key = match event::read()? {
                     Event::Key(key) => key,
                     Event::Mouse(mouse) => {
-                        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                            app.click_situation_tab(mouse.column, mouse.row);
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                app.click(mouse.column, mouse.row);
+                            }
+                            MouseEventKind::ScrollUp => {
+                                app.scroll_modal(-1);
+                            }
+                            MouseEventKind::ScrollDown => {
+                                app.scroll_modal(1);
+                            }
+                            _ => {}
                         }
                         continue;
                     }
@@ -583,10 +770,22 @@ pub fn run(identity: client::AgentIdentity, autoplay: bool, show_map: bool) -> i
                     KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
                         app.situation_scroll = app.situation_scroll.saturating_add(1);
                     }
-                    KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
-                    KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if !app.scroll_modal(-1) {
+                            app.move_selection(-1);
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if !app.scroll_modal(1) {
+                            app.move_selection(1);
+                        }
+                    }
                     KeyCode::Enter => app.confirm(),
-                    KeyCode::Esc | KeyCode::Backspace => app.back(),
+                    KeyCode::Esc | KeyCode::Backspace => {
+                        if !app.close_modal() {
+                            app.back();
+                        }
+                    }
                     KeyCode::Char('m') => {
                         show_map = !show_map;
                         last_map_key = None;
@@ -704,6 +903,7 @@ fn draw(
         list_area,
         &mut list_state,
     );
+    record_command_hits(app, &rows, list_area, list_state.offset());
     if let (Some(area), Some(detail)) = (detail_area, detail) {
         frame.render_widget(
             Paragraph::new(detail)
@@ -735,7 +935,64 @@ fn draw(
             .wrap(Wrap { trim: false }),
         messages,
     );
+    if let Some(card) = app.detail_modal.as_ref() {
+        app.modal_hits =
+            detail::draw_detail_modal(frame, frame.area(), card, &mut app.modal_scroll);
+    }
     map_area
+}
+
+fn record_command_hits(app: &mut App, rows: &[Row], list_area: Rect, offset: usize) {
+    app.command_hits.clear();
+    let Some(turn) = app.current.as_ref() else {
+        return;
+    };
+    let inner = Rect::new(
+        list_area.x.saturating_add(1),
+        list_area.y.saturating_add(1),
+        list_area.width.saturating_sub(2),
+        list_area.height.saturating_sub(2),
+    );
+    let content_x = inner.x + if rows.is_empty() { 0 } else { 2 };
+    for (index, row) in rows
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(usize::from(inner.height))
+    {
+        let y = inner.y + u16::try_from(index - offset).unwrap_or(0);
+        for (range, detail) in row_detail_spans(row, &turn.request) {
+            let x = content_x.saturating_add(u16::try_from(range.start).unwrap_or(u16::MAX));
+            let width = u16::try_from(range.end - range.start).unwrap_or(0);
+            if width > 0 {
+                app.command_hits.push((Rect::new(x, y, width, 1), detail));
+            }
+        }
+    }
+}
+
+fn row_detail_spans(row: &Row, request: &ActRequest) -> Vec<(std::ops::Range<usize>, DetailRef)> {
+    match row {
+        Row::Command(index) => {
+            let command = &request.commands[*index];
+            let text = command_line(command, request);
+            let prefix = format!("{index}  ").chars().count();
+            command_detail_spans(command, request)
+                .into_iter()
+                .map(|(range, detail)| {
+                    let start = prefix + text[..range.start].chars().count();
+                    let end = prefix + text[..range.end].chars().count();
+                    (start..end, detail)
+                })
+                .collect()
+        }
+        Row::Move { stack, .. } => {
+            let start = "move ".chars().count();
+            let end = start + stack.chars().count();
+            vec![(start..end, DetailRef::Stack(stack.clone()))]
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn row_label(row: &Row, request: &ActRequest) -> String {
@@ -866,6 +1123,7 @@ fn draw_situation(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .areas(inner);
     app.tab_hits.clear();
+    app.situation_hits.clear();
     if !tab_bar.is_empty() {
         let separator = " | ";
         let width = tabs.iter().map(|tab| tab.title().len()).sum::<usize>()
@@ -896,20 +1154,37 @@ fn draw_situation(frame: &mut Frame, area: Rect, app: &mut App) {
         );
     }
 
-    let paragraph = Paragraph::new(situation_text(
-        app.current.as_ref().map(|turn| &turn.request),
-        app.situation_tab,
-    ))
-    .wrap(Wrap { trim: false });
+    let request = app.current.as_ref().map(|turn| &turn.request);
+    let index = request.map(detail_index).unwrap_or_default();
+    let text = situation_text(request, app.situation_tab);
+    let lines = situation::wrapped_lines(&text, usize::from(viewport.width), &index);
     if !viewport.is_empty() {
-        let max_scroll = paragraph
-            .line_count(viewport.width)
-            .saturating_sub(usize::from(viewport.height));
+        let max_scroll = lines.len().saturating_sub(usize::from(viewport.height));
         app.situation_scroll = app
             .situation_scroll
             .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
     }
-    frame.render_widget(paragraph.scroll((app.situation_scroll, 0)), viewport);
+    let scroll = usize::from(app.situation_scroll);
+    for (row, (_, unit)) in lines
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(usize::from(viewport.height))
+    {
+        if let Some(unit) = unit {
+            let y = viewport.y + u16::try_from(row - scroll).unwrap_or(0);
+            app.situation_hits
+                .push((Rect::new(viewport.x, y, viewport.width, 1), unit.clone()));
+        }
+    }
+    let paragraph = Paragraph::new(
+        lines
+            .iter()
+            .skip(scroll)
+            .map(|(line, _)| Line::from(line.as_str()))
+            .collect::<Vec<_>>(),
+    );
+    frame.render_widget(paragraph, viewport);
 }
 
 #[cfg(test)]
@@ -1360,14 +1635,8 @@ mod tests {
             text.contains("city cap Capital @ 4,4 entrance 5,5 you"),
             "{text}"
         );
-        assert!(
-            text.contains("  unit u1 soldier front center hp 30/100 lvl 2"),
-            "{text}"
-        );
-        assert!(
-            text.contains("  unit u2 guard hp 0/100 lvl 1 dead"),
-            "{text}"
-        );
+        assert!(!text.contains("unit u1 soldier"), "{text}");
+        assert!(!text.contains("unit u2 guard"), "{text}");
         assert!(
             text.contains("city far Far Keep @ 8,9 entrance 11,12 enemy"),
             "{text}"
@@ -1821,6 +2090,436 @@ mod tests {
         assert!(text.contains("  Squire: Greetings, milord."), "{text}");
         assert!(text.contains("    The barrows stir."), "{text}");
         assert_eq!(gallean_agent::policy::choose(&request).unwrap(), 0);
+    }
+
+    #[test]
+    fn clicking_a_city_and_stack_opens_their_detail_modal() {
+        let (turn, _reply) = turn(vec![Command::EndTurn]);
+        let mut request = turn.request;
+        request.cities = vec![CityView {
+            id: "cap".into(),
+            name: "Capital".into(),
+            owner: 1,
+            x: 4,
+            y: 4,
+            entrance_x: 5,
+            entrance_y: 5,
+            own: true,
+            units: vec![UnitView {
+                id: "u1".into(),
+                definition: "soldier".into(),
+                hp: 30,
+                max_hp: 100,
+                level: 2,
+                line: Some(0),
+                flank: Some(1),
+            }],
+        }];
+        let (reply, _unused) = mpsc::channel();
+        let mut app = App::new();
+        let (inspect_tx, inspect_rx) = mpsc::channel();
+        app.inspect = Some(inspect_tx);
+        app.push(Turn { request, reply });
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 30)).unwrap();
+        let log = VecDeque::new();
+        terminal
+            .draw(|frame| {
+                draw(frame, &mut app, "addr", &log, false, "", false);
+            })
+            .unwrap();
+
+        let city = app
+            .situation_hits
+            .iter()
+            .find(|(_, detail)| *detail == DetailRef::City("cap".into()))
+            .map(|(rect, _)| *rect)
+            .expect("city hit");
+        app.click(city.x + 2, city.y);
+        let request = inspect_rx.try_recv().expect("city inspect");
+        assert_eq!(
+            request.target,
+            gallean_agent::protobuf::InspectTarget::City("cap".into())
+        );
+        assert_eq!(app.detail_modal.as_ref().unwrap().title, "Capital");
+        assert!(app
+            .detail_modal
+            .as_ref()
+            .unwrap()
+            .lines
+            .contains(&"  unit u1 soldier front center hp 30/100 lvl 2".to_owned()));
+        request
+            .reply
+            .send(vec![Inspected {
+                kind: "city".into(),
+                id: "cap".into(),
+                text: "Capital\ncity level 1\ngarrison units:\n  unit u1 soldier front center hp 30/100 lvl 2\ncity inventory:\n  item i1: Potion (Healing potion)".into(),
+            }])
+            .unwrap();
+        app.poll_inspect();
+        let lines = &app.detail_modal.as_ref().unwrap().lines;
+        assert!(lines.contains(&"city level 1".to_owned()));
+        assert!(lines.contains(&"  item i1: Potion (Healing potion)".to_owned()));
+        assert!(app.close_modal());
+
+        let stack = app
+            .situation_hits
+            .iter()
+            .find(|(_, detail)| *detail == DetailRef::Stack("s".into()))
+            .map(|(rect, _)| *rect)
+            .expect("stack hit");
+        app.click(stack.x + 2, stack.y);
+        let request = inspect_rx.try_recv().expect("stack inspect");
+        assert_eq!(
+            request.target,
+            gallean_agent::protobuf::InspectTarget::Stack("s".into())
+        );
+        let card = app.detail_modal.as_ref().unwrap();
+        assert_eq!(card.title, "stack s");
+        assert!(card.lines.contains(&"id: s".to_owned()));
+        assert!(card.lines.contains(&"movement: 6".to_owned()));
+        request
+            .reply
+            .send(vec![Inspected {
+                kind: "stack".into(),
+                id: "s".into(),
+                text: "stack s\nHero's party\ninventory:\n  item i2: Sword (Weapon)".into(),
+            }])
+            .unwrap();
+        app.poll_inspect();
+        assert!(app
+            .detail_modal
+            .as_ref()
+            .unwrap()
+            .lines
+            .contains(&"  item i2: Sword (Weapon)".to_owned()));
+    }
+
+    #[test]
+    fn clicking_an_item_in_inventory_opens_markdown_item_modal() {
+        let (turn, _reply) = turn(vec![Command::TransferItem {
+            item: "potion".into(),
+            title: "Healing Potion".into(),
+            source: gallean_agent::protocol::UnitGroup::City("cap".into()),
+            target: gallean_agent::protocol::UnitGroup::Stack("s".into()),
+        }]);
+        let mut request = turn.request;
+        request.cities = vec![CityView {
+            id: "cap".into(),
+            name: "Capital".into(),
+            owner: 1,
+            x: 4,
+            y: 4,
+            entrance_x: 5,
+            entrance_y: 5,
+            own: true,
+            units: vec![],
+        }];
+        let (reply, _unused) = mpsc::channel();
+        let mut app = App::new();
+        let (inspect_tx, inspect_rx) = mpsc::channel();
+        app.inspect = Some(inspect_tx);
+        app.push(Turn { request, reply });
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 30)).unwrap();
+        let log = VecDeque::new();
+        let mut redraw = |app: &mut App| {
+            terminal
+                .draw(|frame| {
+                    draw(frame, app, "addr", &log, false, "", false);
+                })
+                .unwrap();
+        };
+        redraw(&mut app);
+        let city = app
+            .situation_hits
+            .iter()
+            .find(|(_, detail)| *detail == DetailRef::City("cap".into()))
+            .map(|(rect, _)| *rect)
+            .expect("city hit");
+        app.click(city.x + 2, city.y);
+        let city_inspect = inspect_rx.try_recv().expect("city inspect");
+        city_inspect
+            .reply
+            .send(vec![Inspected {
+                kind: "city".into(),
+                id: "cap".into(),
+                text: "Capital\ncity level 1\ncity inventory:\n  item potion: Healing Potion (Healing potion)"
+                    .into(),
+            }])
+            .unwrap();
+        app.poll_inspect();
+        redraw(&mut app);
+        let item = app
+            .modal_hits
+            .iter()
+            .find(|(_, detail)| *detail == DetailRef::Item("potion".into()))
+            .map(|(rect, _)| *rect)
+            .expect("item hit in modal");
+        app.click(item.x + 2, item.y);
+        let item_inspect = inspect_rx.try_recv().expect("item inspect");
+        assert_eq!(
+            item_inspect.target,
+            gallean_agent::protobuf::InspectTarget::Item("potion".into())
+        );
+        assert_eq!(app.detail_modal.as_ref().unwrap().title, "Healing Potion");
+        item_inspect
+            .reply
+            .send(vec![Inspected {
+                kind: "item".into(),
+                id: "potion".into(),
+                text: "Healing Potion (Healing potion)\nRestores 30 hit points.\nArmor +5\nplace inventory"
+                    .into(),
+            }])
+            .unwrap();
+        app.poll_inspect();
+        let card = app.detail_modal.as_ref().unwrap();
+        assert!(card.markdown);
+        let markdown = card.lines.join("\n");
+        assert!(markdown.contains("# Healing Potion"), "{markdown}");
+        assert!(markdown.contains("*Healing potion*"), "{markdown}");
+        assert!(markdown.contains("Restores 30 hit points."), "{markdown}");
+        assert!(markdown.contains("- Armor +5"), "{markdown}");
+        assert!(markdown.contains("place: inventory"), "{markdown}");
+    }
+
+    #[test]
+    fn clicking_a_unit_identifier_opens_its_detail_modal() {
+        let (turn, _reply) = turn(vec![Command::HealUnit {
+            unit: "u1".into(),
+            group: gallean_agent::protocol::UnitGroup::City("cap".into()),
+        }]);
+        let mut request = turn.request;
+        request.stacks[0].units = vec![UnitView {
+            id: "u1".into(),
+            definition: "soldier".into(),
+            hp: 30,
+            max_hp: 100,
+            level: 2,
+            line: Some(0),
+            flank: Some(1),
+        }];
+        let (reply, _unused) = mpsc::channel();
+        let mut app = App::new();
+        app.push(Turn { request, reply });
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 30)).unwrap();
+        let log = VecDeque::new();
+        terminal
+            .draw(|frame| {
+                draw(frame, &mut app, "addr", &log, false, "", false);
+            })
+            .unwrap();
+
+        let situation = app
+            .situation_hits
+            .iter()
+            .find(|(_, unit)| *unit == DetailRef::WorldUnit("u1".into()))
+            .map(|(rect, _)| *rect)
+            .expect("situation unit hit");
+        app.click(situation.x + 2, situation.y);
+        let card = app.detail_modal.as_ref().expect("unit modal");
+        assert_eq!(card.title, "soldier");
+        assert!(card.lines.contains(&"id: u1".to_owned()));
+        assert!(card.lines.contains(&"health: 30 / 100".to_owned()));
+        assert!(card.lines.contains(&"formation: front center".to_owned()));
+        assert!(card.lines.contains(&"location: stack s".to_owned()));
+        app.click(0, 0);
+        assert!(app.detail_modal.is_none());
+
+        let command = app
+            .command_hits
+            .iter()
+            .find(|(_, unit)| *unit == DetailRef::WorldUnit("u1".into()))
+            .map(|(rect, _)| *rect)
+            .expect("command unit hit");
+        app.click(command.x, command.y);
+        assert!(app.detail_modal.is_some());
+        assert!(app.close_modal());
+        assert!(app.detail_modal.is_none());
+    }
+
+    #[test]
+    fn detail_modal_uses_the_game_inspection_card() {
+        let (turn, _reply) = turn(vec![Command::EndTurn]);
+        let mut request = turn.request;
+        request.stacks[0].units = vec![UnitView {
+            id: "u1".into(),
+            definition: "soldier".into(),
+            hp: 30,
+            max_hp: 100,
+            level: 2,
+            line: Some(0),
+            flank: Some(1),
+        }];
+        let (reply, _unused) = mpsc::channel();
+        let mut app = App::new();
+        let (inspect_tx, inspect_rx) = mpsc::channel();
+        app.inspect = Some(inspect_tx);
+        app.push(Turn { request, reply });
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 30)).unwrap();
+        let log = VecDeque::new();
+        terminal
+            .draw(|frame| {
+                draw(frame, &mut app, "addr", &log, false, "", false);
+            })
+            .unwrap();
+        let situation = app
+            .situation_hits
+            .iter()
+            .find(|(_, unit)| *unit == DetailRef::WorldUnit("u1".into()))
+            .map(|(rect, _)| *rect)
+            .expect("situation unit hit");
+        app.click(situation.x + 2, situation.y);
+        let request = inspect_rx.try_recv().expect("inspect request");
+        assert_eq!(
+            request.target,
+            gallean_agent::protobuf::InspectTarget::Unit("u1".into())
+        );
+        assert_eq!(
+            app.detail_modal.as_ref().unwrap().lines,
+            vec![
+                "id: u1".to_owned(),
+                "level: 2".to_owned(),
+                "health: 30 / 100".to_owned(),
+                "formation: front center".to_owned(),
+                "location: stack s".to_owned(),
+            ]
+        );
+        request
+            .reply
+            .send(vec![Inspected {
+                kind: "unit".into(),
+                id: "u1".into(),
+                text: "soldier level 2 hp 30/100\nBrave fighter.\narmor 0 (+50)\naccuracy 80%"
+                    .into(),
+            }])
+            .unwrap();
+        app.poll_inspect();
+        let card = app.detail_modal.as_ref().unwrap();
+        assert_eq!(card.title, "soldier");
+        assert!(card.lines.contains(&"Brave fighter.".to_owned()));
+        assert!(card.lines.contains(&"armor 0 (+50)".to_owned()));
+        assert!(card.lines.contains(&"accuracy 80%".to_owned()));
+        app.click(0, 0);
+        assert!(app.detail_modal.is_none());
+    }
+
+    #[test]
+    fn battle_command_targets_open_their_own_detail_modal() {
+        let request = ActRequest {
+            version: VERSION,
+            phase: Phase::Battle,
+            player_id: 1,
+            turn: 1,
+            gold: 0,
+            death_mana: 0,
+            rune_mana: 0,
+            life_mana: 0,
+            infernal_mana: 0,
+            grove_mana: 0,
+            battle_unit: Some(1),
+            stacks: vec![],
+            cities: vec![],
+            buildings: vec![],
+            ruins: vec![],
+            map: None,
+            objects: vec![],
+            leader_upgrade: None,
+            hotseat_turn: None,
+            reward: None,
+            dialog: None,
+            income: None,
+            objective: None,
+            journal: JournalView::empty(),
+            goals: vec![],
+            battle_units: vec![
+                BattleUnitView {
+                    id: 1,
+                    side: Side::Attacker,
+                    own: true,
+                    line: 0,
+                    flank: 0,
+                    hp: 40,
+                    max_hp: 60,
+                    level: 1,
+                    definition: "fighter".into(),
+                    attack: "Damage: One adjacent cell 1 (Melee)".into(),
+                },
+                BattleUnitView {
+                    id: 2,
+                    side: Side::Defender,
+                    own: false,
+                    line: 1,
+                    flank: 1,
+                    hp: 10,
+                    max_hp: 30,
+                    level: 1,
+                    definition: "raider".into(),
+                    attack: "Damage: All units 6 (All)".into(),
+                },
+            ],
+            commands: vec![Command::AttackUnit {
+                attacker: 1,
+                target: 2,
+            }],
+        };
+        let (reply, _unused) = mpsc::channel();
+        let mut app = App::new();
+        app.push(Turn { request, reply });
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 30)).unwrap();
+        let log = VecDeque::new();
+        terminal
+            .draw(|frame| {
+                draw(frame, &mut app, "addr", &log, false, "", false);
+            })
+            .unwrap();
+
+        let label = {
+            let turn = app.current.as_ref().unwrap();
+            row_label(&app.rows()[0], &turn.request)
+        };
+        assert!(label.contains("attack 1 -> 2"), "{label}");
+        let attacker = app
+            .command_hits
+            .iter()
+            .find(|(_, unit)| *unit == DetailRef::BattleUnit(1))
+            .map(|(rect, _)| *rect)
+            .expect("attacker hit");
+        let command_row = app
+            .command_hits
+            .iter()
+            .find(|(_, unit)| *unit == DetailRef::BattleUnit(2))
+            .map(|(rect, _)| *rect)
+            .expect("target hit");
+        assert!(attacker.x < command_row.x);
+        app.click(command_row.x, command_row.y);
+        let card = app.detail_modal.as_ref().expect("unit modal");
+        assert_eq!(card.title, "raider");
+        assert!(card.lines.contains(&"side: defender (enemy)".to_owned()));
+        assert!(card
+            .lines
+            .contains(&"attack: Damage: All units 6 (All)".to_owned()));
+        assert!(app.close_modal());
+
+        let situation = app
+            .situation_hits
+            .iter()
+            .find(|(_, unit)| *unit == DetailRef::BattleUnit(1))
+            .map(|(rect, _)| *rect)
+            .expect("situation battle hit");
+        app.click(situation.x + 2, situation.y);
+        assert_eq!(app.detail_modal.as_ref().unwrap().title, "fighter");
+        assert!(app.close_modal());
+
+        let _situation = app
+            .situation_hits
+            .iter()
+            .find(|(_, unit)| *unit == DetailRef::BattleUnit(2))
+            .map(|(rect, _)| *rect)
+            .expect("situation enemy hit");
     }
 
     #[test]
