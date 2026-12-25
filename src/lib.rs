@@ -1,4 +1,5 @@
 pub mod credential;
+pub mod game_log;
 mod grpc;
 pub mod knowledge;
 pub mod memory;

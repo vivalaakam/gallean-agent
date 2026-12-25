@@ -3,11 +3,14 @@ pub(crate) mod log;
 mod prompt;
 mod situation;
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::mpsc::{self, Sender};
 
 use crate::client;
-use gallean_agent::protocol::{formation_slot, ActRequest, Command, Inspected, Phase, UnitGroup};
+use gallean_agent::protocol::{
+    formation_slot, ActRequest, Command, Inspected, MapView, Phase, UnitGroup,
+};
 pub(crate) use prompt::{
     decision_action_prompt, decision_kind_prompt, DECISION_INSTRUCTIONS, KIND_INSTRUCTIONS,
 };
@@ -50,6 +53,8 @@ enum Row {
     SwapInternal,
     SwapExternal,
     Hire,
+    Heal,
+    Resurrect,
     Group(UnitGroup),
     Unit {
         unit: String,
@@ -66,6 +71,12 @@ enum Row {
     },
     HireChoice {
         choice: String,
+    },
+    AttackTarget {
+        index: usize,
+    },
+    ActionChoice {
+        index: usize,
     },
 }
 
@@ -88,9 +99,28 @@ enum Picker {
         spell: String,
     },
     Buildings,
+    BuildConfirm {
+        index: usize,
+        summary: String,
+    },
+    Heals,
+    HealConfirm {
+        index: usize,
+        summary: String,
+    },
+    Resurrects,
+    ResurrectConfirm {
+        index: usize,
+        summary: String,
+    },
     Attackers,
     AttackTargets {
         attacker: String,
+    },
+    AttackConfirm {
+        attacker: String,
+        index: usize,
+        summary: String,
     },
     SwapInternalGroups,
     SwapInternalUnits {
@@ -167,6 +197,9 @@ pub(crate) struct Flow {
 const INTERNAL_SWAP_STEPS: &[&str] = &["Group", "Unit", "Position", "Confirm"];
 const EXTERNAL_SWAP_STEPS: &[&str] = &["Source", "Unit", "Position", "Confirm"];
 const HIRE_STEPS: &[&str] = &["Where", "Who", "Confirm"];
+const ATTACK_STEPS: &[&str] = &["Attacker", "Target", "Confirm"];
+const BUILD_STEPS: &[&str] = &["Building", "Confirm"];
+const UNIT_ACTION_STEPS: &[&str] = &["Unit", "Confirm"];
 
 pub(crate) struct App {
     queue: VecDeque<Turn>,
@@ -278,8 +311,25 @@ impl App {
                 .collect(),
             Some(Picker::Buildings) => build_commands(&turn.request)
                 .into_iter()
-                .map(Row::Command)
+                .map(|index| Row::ActionChoice { index })
                 .collect(),
+            Some(
+                Picker::BuildConfirm { .. }
+                | Picker::HealConfirm { .. }
+                | Picker::ResurrectConfirm { .. },
+            ) => Vec::new(),
+            Some(Picker::Heals) => unit_action_commands(&turn.request, |command| {
+                matches!(command, Command::HealUnit { .. })
+            })
+            .into_iter()
+            .map(|index| Row::ActionChoice { index })
+            .collect(),
+            Some(Picker::Resurrects) => unit_action_commands(&turn.request, |command| {
+                matches!(command, Command::ResurrectUnit { .. })
+            })
+            .into_iter()
+            .map(|index| Row::ActionChoice { index })
+            .collect(),
             Some(Picker::Attackers) => attack_groups(&turn.request)
                 .into_iter()
                 .map(|group| Row::Attacker {
@@ -293,8 +343,9 @@ impl App {
                 .map(|group| group.commands)
                 .unwrap_or_default()
                 .into_iter()
-                .map(Row::Command)
+                .map(|index| Row::AttackTarget { index })
                 .collect(),
+            Some(Picker::AttackConfirm { .. }) => Vec::new(),
             Some(Picker::SwapInternalGroups) => swap_internal_groups(&turn.request)
                 .into_iter()
                 .map(Row::Group)
@@ -396,14 +447,41 @@ impl App {
                 });
             }
             Row::Build => self.open_group(Picker::Buildings),
+            Row::Heal => self.open_group(Picker::Heals),
+            Row::Resurrect => self.open_group(Picker::Resurrects),
             Row::Attack => self.open_group(Picker::Attackers),
-            Row::Attacker { id, commands } => {
-                self.selected = commands
-                    .iter()
-                    .position(|index| self.suggested == Some(*index))
-                    .unwrap_or(0);
-                self.picker = Some(Picker::AttackTargets { attacker: id });
+            Row::Attacker { id, .. } => {
+                self.open_group(Picker::AttackTargets { attacker: id });
             }
+            Row::AttackTarget { index } => {
+                if let Some(Picker::AttackTargets { attacker }) = self.picker.clone() {
+                    let summary = self.command_summary(index);
+                    self.selected = 0;
+                    self.picker = Some(Picker::AttackConfirm {
+                        attacker,
+                        index,
+                        summary,
+                    });
+                }
+            }
+            Row::ActionChoice { index } => match self.picker.clone() {
+                Some(Picker::Buildings) => {
+                    let summary = self.command_summary(index);
+                    self.selected = 0;
+                    self.picker = Some(Picker::BuildConfirm { index, summary });
+                }
+                Some(Picker::Heals) => {
+                    let summary = self.command_summary(index);
+                    self.selected = 0;
+                    self.picker = Some(Picker::HealConfirm { index, summary });
+                }
+                Some(Picker::Resurrects) => {
+                    let summary = self.command_summary(index);
+                    self.selected = 0;
+                    self.picker = Some(Picker::ResurrectConfirm { index, summary });
+                }
+                _ => self.finish(index),
+            },
             Row::SwapInternal => self.open_group(Picker::SwapInternalGroups),
             Row::SwapExternal => self.open_group(Picker::SwapExternalGroups),
             Row::Hire => self.open_group(Picker::HirePlaces),
@@ -570,6 +648,44 @@ impl App {
                     .position(|row| matches!(row, Row::Build))
                     .unwrap_or(0);
             }
+            Picker::BuildConfirm { index, .. } => {
+                self.picker = Some(Picker::Buildings);
+                self.selected = self
+                    .rows()
+                    .iter()
+                    .position(|row| matches!(row, Row::ActionChoice { index: i } if *i == index))
+                    .unwrap_or(0);
+            }
+            Picker::Heals => {
+                self.selected = self
+                    .rows()
+                    .iter()
+                    .position(|row| matches!(row, Row::Heal))
+                    .unwrap_or(0);
+            }
+            Picker::HealConfirm { index, .. } => {
+                self.picker = Some(Picker::Heals);
+                self.selected = self
+                    .rows()
+                    .iter()
+                    .position(|row| matches!(row, Row::ActionChoice { index: i } if *i == index))
+                    .unwrap_or(0);
+            }
+            Picker::Resurrects => {
+                self.selected = self
+                    .rows()
+                    .iter()
+                    .position(|row| matches!(row, Row::Resurrect))
+                    .unwrap_or(0);
+            }
+            Picker::ResurrectConfirm { index, .. } => {
+                self.picker = Some(Picker::Resurrects);
+                self.selected = self
+                    .rows()
+                    .iter()
+                    .position(|row| matches!(row, Row::ActionChoice { index: i } if *i == index))
+                    .unwrap_or(0);
+            }
             Picker::Attackers => {
                 self.selected = self
                     .rows()
@@ -583,6 +699,16 @@ impl App {
                     .rows()
                     .iter()
                     .position(|row| matches!(row, Row::Attacker { id, .. } if id == &attacker))
+                    .unwrap_or(0);
+            }
+            Picker::AttackConfirm {
+                attacker, index, ..
+            } => {
+                self.picker = Some(Picker::AttackTargets { attacker });
+                self.selected = self
+                    .rows()
+                    .iter()
+                    .position(|row| matches!(row, Row::AttackTarget { index: i } if *i == index))
                     .unwrap_or(0);
             }
             Picker::SwapInternalGroups => {
@@ -810,6 +936,16 @@ impl App {
                 }
             }
             Row::Slot { index, .. } => *index == command,
+            Row::AttackTarget { index } => *index == command,
+            Row::ActionChoice { index } => *index == command,
+            Row::Heal => matches!(
+                turn.request.commands.get(command),
+                Some(Command::HealUnit { .. })
+            ),
+            Row::Resurrect => matches!(
+                turn.request.commands.get(command),
+                Some(Command::ResurrectUnit { .. })
+            ),
         }
     }
 
@@ -937,6 +1073,23 @@ impl App {
             Picker::HirePlaces => ("Hire", HIRE_STEPS, 0, None),
             Picker::HireChoices { .. } => ("Hire", HIRE_STEPS, 1, None),
             Picker::HireConfirm { summary, .. } => ("Hire", HIRE_STEPS, 2, Some(summary.clone())),
+            Picker::Buildings => ("Build", BUILD_STEPS, 0, None),
+            Picker::BuildConfirm { summary, .. } => {
+                ("Build", BUILD_STEPS, 1, Some(summary.clone()))
+            }
+            Picker::Heals => ("Heal", UNIT_ACTION_STEPS, 0, None),
+            Picker::HealConfirm { summary, .. } => {
+                ("Heal", UNIT_ACTION_STEPS, 1, Some(summary.clone()))
+            }
+            Picker::Resurrects => ("Resurrect", UNIT_ACTION_STEPS, 0, None),
+            Picker::ResurrectConfirm { summary, .. } => {
+                ("Resurrect", UNIT_ACTION_STEPS, 1, Some(summary.clone()))
+            }
+            Picker::Attackers => ("Attack", ATTACK_STEPS, 0, None),
+            Picker::AttackTargets { .. } => ("Attack", ATTACK_STEPS, 1, None),
+            Picker::AttackConfirm { summary, .. } => {
+                ("Attack", ATTACK_STEPS, 2, Some(summary.clone()))
+            }
             _ => return None,
         };
         let labels = if summary.is_some() {
@@ -969,7 +1122,11 @@ impl App {
         let index = match self.picker.as_ref() {
             Some(Picker::SwapInternalConfirm { index, .. })
             | Some(Picker::SwapExternalConfirm { index, .. })
-            | Some(Picker::HireConfirm { index, .. }) => Some(*index),
+            | Some(Picker::HireConfirm { index, .. })
+            | Some(Picker::AttackConfirm { index, .. })
+            | Some(Picker::BuildConfirm { index, .. })
+            | Some(Picker::HealConfirm { index, .. })
+            | Some(Picker::ResurrectConfirm { index, .. }) => Some(*index),
             _ => None,
         };
         if let Some(index) = index {
@@ -1002,9 +1159,15 @@ impl App {
                     None => "Cast spell".to_owned(),
                 }
             }
-            Some(Picker::Buildings) => "Build".to_owned(),
-            Some(Picker::Attackers) => "Attack".to_owned(),
-            Some(Picker::AttackTargets { attacker }) => format!("Attack {attacker}"),
+            Some(Picker::Buildings) => "Build: choose building".to_owned(),
+            Some(Picker::BuildConfirm { .. }) => "Build: confirm".to_owned(),
+            Some(Picker::Heals) => "Heal: choose unit".to_owned(),
+            Some(Picker::HealConfirm { .. }) => "Heal: confirm".to_owned(),
+            Some(Picker::Resurrects) => "Resurrect: choose unit".to_owned(),
+            Some(Picker::ResurrectConfirm { .. }) => "Resurrect: confirm".to_owned(),
+            Some(Picker::Attackers) => "Attack: choose attacker".to_owned(),
+            Some(Picker::AttackTargets { .. }) => "Attack: choose target".to_owned(),
+            Some(Picker::AttackConfirm { .. }) => "Attack: confirm".to_owned(),
             Some(Picker::SwapInternalGroups) => "Swap internal: choose group".to_owned(),
             Some(Picker::SwapInternalUnits { .. }) => "Swap internal: choose unit".to_owned(),
             Some(Picker::SwapInternalSlots { .. }) => "Swap internal: choose position".to_owned(),
@@ -1123,6 +1286,8 @@ fn main_rows(request: &ActRequest) -> Vec<Row> {
     let mut swap_internal = false;
     let mut swap_external = false;
     let mut hire = false;
+    let mut heal = false;
+    let mut resurrect = false;
     for (index, command) in request.commands.iter().enumerate() {
         match command {
             Command::SwapUnit { .. } => {
@@ -1143,6 +1308,18 @@ fn main_rows(request: &ActRequest) -> Vec<Row> {
                 if !hire {
                     hire = true;
                     rows.push(Row::Hire);
+                }
+            }
+            Command::HealUnit { .. } => {
+                if !heal {
+                    heal = true;
+                    rows.push(Row::Heal);
+                }
+            }
+            Command::ResurrectUnit { .. } => {
+                if !resurrect {
+                    resurrect = true;
+                    rows.push(Row::Resurrect);
                 }
             }
             Command::MoveStack { stack, x, y } if move_hints(request, *x, *y).is_empty() => {
@@ -1189,6 +1366,142 @@ struct AttackGroup {
     commands: Vec<usize>,
 }
 
+fn attack_target_label(command: &Command, request: &ActRequest) -> String {
+    match command {
+        Command::AttackStack { stack, target } => {
+            let target_position = request
+                .stacks
+                .iter()
+                .find(|view| &view.id == target)
+                .map(|view| (view.x, view.y));
+            let label = match target_position {
+                Some((x, y)) => format!("enemy {target} @ {x},{y}"),
+                None => format!("enemy {target}"),
+            };
+            with_attack_cost(label, stack, target_position, request)
+        }
+        Command::AttackRuin { stack, target } => {
+            let ruin = request.ruins.iter().find(|view| &view.id == target);
+            let target_position = ruin.map(|view| (view.x, view.y));
+            let label = match ruin {
+                Some(view) if !view.name.is_empty() => {
+                    format!("ruin {} ({target}) @ {},{}", view.name, view.x, view.y)
+                }
+                Some(view) => format!("ruin {target} @ {},{}", view.x, view.y),
+                None => format!("ruin {target}"),
+            };
+            with_attack_cost(label, stack, target_position, request)
+        }
+        Command::AttackUnit { target, .. } => {
+            match request.battle_units.iter().find(|unit| unit.id == *target) {
+                Some(unit) if !unit.definition.is_empty() => {
+                    format!("unit #{target} {}", unit.definition)
+                }
+                _ => format!("unit #{target}"),
+            }
+        }
+        Command::AttackTile {
+            side, line, flank, ..
+        } => format!(
+            "tile {side} {}",
+            formation_slot(i32::from(*line), i32::from(*flank))
+        ),
+        _ => command_line(command, request),
+    }
+}
+
+fn with_attack_cost(
+    label: String,
+    attacker: &str,
+    target: Option<(i32, i32)>,
+    request: &ActRequest,
+) -> String {
+    let Some(target) = target else {
+        return label;
+    };
+    match attack_path_cost(request, attacker, target) {
+        Some(cost) => format!("{label} [{cost} MP]"),
+        None => label,
+    }
+}
+
+fn attack_path_cost(request: &ActRequest, attacker: &str, target: (i32, i32)) -> Option<i32> {
+    let stack = request
+        .stacks
+        .iter()
+        .find(|view| view.id == attacker && view.own)?;
+    let map = request.map.as_ref()?;
+    shortest_path_cost(map, (stack.x, stack.y), target)
+}
+
+fn shortest_path_cost(map: &MapView, start: (i32, i32), goal: (i32, i32)) -> Option<i32> {
+    if start == goal {
+        return Some(0);
+    }
+    if map.width <= 0 || map.height <= 0 {
+        return None;
+    }
+    let width = map.width as usize;
+    let height = map.height as usize;
+    let index = |x: i32, y: i32| (y as usize) * width + (x as usize);
+    let mut distance = vec![i32::MAX; width * height];
+    distance[index(start.0, start.1)] = 0;
+    let mut queue = BinaryHeap::new();
+    queue.push(Reverse((0i32, start.0, start.1)));
+    while let Some(Reverse((cost, x, y))) = queue.pop() {
+        if cost > distance[index(x, y)] {
+            continue;
+        }
+        if (x, y) == goal {
+            return Some(cost);
+        }
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = x + dx;
+                let ny = y + dy;
+                if nx < 0 || ny < 0 || nx >= map.width || ny >= map.height {
+                    continue;
+                }
+                let Some(step) = map.cell(nx, ny).and_then(map_tile_cost) else {
+                    continue;
+                };
+                let next = cost.saturating_add(step);
+                if next < distance[index(nx, ny)] {
+                    distance[index(nx, ny)] = next;
+                    queue.push(Reverse((next, nx, ny)));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn map_tile_cost(code: u8) -> Option<i32> {
+    match code {
+        0 => None,
+        1 | 2 => Some(2),
+        code if code < 32 => {
+            let owner = code >> 2;
+            if owner == 0 {
+                return None;
+            }
+            if owner == 7 {
+                return Some(6);
+            }
+            match code & 3 {
+                0 => Some(2),
+                1 => Some(4),
+                2 => None,
+                _ => Some(1),
+            }
+        }
+        _ => Some(2),
+    }
+}
+
 fn attack_attacker(command: Option<&Command>) -> Option<String> {
     match command? {
         Command::AttackStack { stack, .. } | Command::AttackRuin { stack, .. } => {
@@ -1220,14 +1533,15 @@ fn attack_groups(request: &ActRequest) -> Vec<AttackGroup> {
 }
 
 fn build_commands(request: &ActRequest) -> Vec<usize> {
+    unit_action_commands(request, |command| matches!(command, Command::Build { .. }))
+}
+
+fn unit_action_commands(request: &ActRequest, predicate: impl Fn(&Command) -> bool) -> Vec<usize> {
     request
         .commands
         .iter()
         .enumerate()
-        .filter_map(|(index, command)| match command {
-            Command::Build { .. } => Some(index),
-            _ => None,
-        })
+        .filter_map(|(index, command)| predicate(command).then_some(index))
         .collect()
 }
 
@@ -1541,11 +1855,15 @@ fn row_label(row: &Row, request: &ActRequest) -> String {
         Row::Build => "build".to_owned(),
         Row::Attack => "attack".to_owned(),
         Row::Attacker { id, .. } => format!("attack {id}"),
+        Row::AttackTarget { index } => attack_target_label(&request.commands[*index], request),
         Row::SwapInternal => "swap-internal".to_owned(),
         Row::SwapExternal => "swap-external".to_owned(),
         Row::Hire => "hire".to_owned(),
         Row::HirePlace { place } => place.clone(),
         Row::HireChoice { choice } => choice.clone(),
+        Row::Heal => "heal".to_owned(),
+        Row::Resurrect => "resurrect".to_owned(),
+        Row::ActionChoice { index } => command_line(&request.commands[*index], request),
         Row::Group(group) => group.to_string(),
         Row::Unit { unit, title } => {
             if title.is_empty() {
@@ -2504,5 +2822,161 @@ mod tests {
         app.confirm_flow();
         assert!(app.flow().is_none());
         assert_eq!(rx.try_recv().unwrap(), 1);
+    }
+
+    #[test]
+    fn attack_flow_chooses_attacker_target_with_cost_and_confirms() {
+        let (turn, rx) = turn(vec![
+            Command::EndTurn,
+            Command::AttackStack {
+                stack: "s".into(),
+                target: "e".into(),
+            },
+        ]);
+        let Turn { mut request, reply } = turn;
+        request.stacks.push(StackView {
+            id: "e".into(),
+            owner: 2,
+            x: 6,
+            y: 5,
+            movement: 0,
+            own: false,
+            units: vec![],
+        });
+        let mut rows = vec!["04".repeat(8); 8];
+        rows[5] = (0..8)
+            .map(|x| if x == 6 { "02" } else { "04" })
+            .collect::<String>();
+        request.map = Some(MapView {
+            width: 8,
+            height: 8,
+            rows,
+        });
+        let mut app = App::new();
+        app.push(Turn { request, reply });
+        let labels = app.row_labels();
+        assert!(labels.iter().any(|line| line == "attack"));
+        assert!(!labels.iter().any(|line| line.starts_with("attack s")));
+        let index = labels.iter().position(|line| line == "attack").unwrap();
+        app.activate(index);
+        let flow = app.flow().expect("attack flow");
+        assert_eq!(flow.title, "Attack");
+        assert_eq!(flow.steps, ["Attacker", "Target", "Confirm"]);
+        assert_eq!(flow.step, 0);
+        assert_eq!(app.row_labels(), vec!["attack s"]);
+        app.activate(0);
+        assert_eq!(app.flow().expect("target step").step, 1);
+        let targets = app.row_labels();
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].contains("enemy e @ 6,5"), "{targets:?}");
+        assert!(targets[0].contains("[4 MP]"), "{targets:?}");
+        app.activate(0);
+        let confirm = app.flow().expect("confirm step");
+        assert_eq!(confirm.step, 2);
+        assert!(confirm.summary.expect("summary").contains("attack s -> e"));
+        app.confirm_flow();
+        assert!(app.flow().is_none());
+        assert_eq!(rx.try_recv().unwrap(), 1);
+    }
+
+    #[test]
+    fn build_flow_chooses_building_and_confirms() {
+        let (turn, rx) = turn(vec![
+            Command::EndTurn,
+            Command::Build {
+                building: "wall".into(),
+                title: "Wall".into(),
+                cost: "100 gold".into(),
+            },
+            Command::Build {
+                building: "tower".into(),
+                title: "Tower".into(),
+                cost: "200 gold".into(),
+            },
+        ]);
+        let mut app = App::new();
+        app.push(turn);
+        let labels = app.row_labels();
+        assert!(labels.iter().any(|line| line == "build"));
+        assert!(!labels.iter().any(|line| line.starts_with("build Wall")));
+        let index = labels.iter().position(|line| line == "build").unwrap();
+        app.activate(index);
+        let flow = app.flow().expect("build flow");
+        assert_eq!(flow.title, "Build");
+        assert_eq!(flow.steps, ["Building", "Confirm"]);
+        assert_eq!(flow.step, 0);
+        let choices = app.row_labels();
+        assert_eq!(choices.len(), 2);
+        assert!(choices[1].contains("Tower"), "{choices:?}");
+        app.activate(1);
+        let confirm = app.flow().expect("confirm step");
+        assert_eq!(confirm.step, 1);
+        assert!(confirm.summary.expect("summary").contains("build Tower"));
+        app.confirm_flow();
+        assert!(app.flow().is_none());
+        assert_eq!(rx.try_recv().unwrap(), 2);
+    }
+
+    #[test]
+    fn heal_and_resurrect_flows_confirm() {
+        let (turn1, rx1) = turn(vec![
+            Command::HealUnit {
+                unit: "u1".into(),
+                group: UnitGroup::Stack("s".into()),
+            },
+            Command::HealUnit {
+                unit: "u2".into(),
+                group: UnitGroup::Stack("s".into()),
+            },
+            Command::ResurrectUnit {
+                unit: "u3".into(),
+                group: UnitGroup::City("cap".into()),
+            },
+        ]);
+        let mut app = App::new();
+        app.push(turn1);
+        let labels = app.row_labels();
+        assert!(labels.iter().any(|line| line == "heal"));
+        assert!(labels.iter().any(|line| line == "resurrect"));
+        assert!(!labels.iter().any(|line| line.starts_with("heal u1")));
+        let heal_index = labels.iter().position(|line| line == "heal").unwrap();
+        app.activate(heal_index);
+        let flow = app.flow().expect("heal flow");
+        assert_eq!(flow.title, "Heal");
+        assert_eq!(flow.steps, ["Unit", "Confirm"]);
+        assert_eq!(app.row_labels().len(), 2);
+        app.activate(1);
+        let confirm = app.flow().expect("heal confirm");
+        assert_eq!(confirm.step, 1);
+        assert!(confirm.summary.expect("summary").contains("heal u2"));
+        app.confirm_flow();
+        assert_eq!(rx1.try_recv().unwrap(), 1);
+
+        let (turn2, rx2) = turn(vec![
+            Command::ResurrectUnit {
+                unit: "u3".into(),
+                group: UnitGroup::City("cap".into()),
+            },
+            Command::EndTurn,
+        ]);
+        let mut app = App::new();
+        app.push(turn2);
+        let labels = app.row_labels();
+        let index = labels.iter().position(|line| line == "resurrect").unwrap();
+        app.activate(index);
+        let flow = app.flow().expect("resurrect flow");
+        assert_eq!(flow.title, "Resurrect");
+        assert_eq!(flow.steps, ["Unit", "Confirm"]);
+        assert_eq!(app.row_labels(), vec!["resurrect u3 in city cap"]);
+        app.activate(0);
+        let confirm = app.flow().expect("resurrect confirm");
+        assert_eq!(confirm.step, 1);
+        assert!(confirm
+            .summary
+            .expect("summary")
+            .contains("resurrect u3 in city cap"));
+        app.confirm_flow();
+        assert!(app.flow().is_none());
+        assert_eq!(rx2.try_recv().unwrap(), 0);
     }
 }

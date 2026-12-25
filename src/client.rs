@@ -4,9 +4,11 @@ use sha3::{Digest, Sha3_256};
 use std::cell::{Cell, OnceCell};
 use std::net::SocketAddr;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gallean_agent::credential::{Credential, CredentialError};
+use gallean_agent::game_log::GameLog;
 use gallean_agent::protobuf;
 use gallean_agent::protocol::ActRequest;
 use gallean_agent::protocol::Inspected;
@@ -93,12 +95,13 @@ fn service_inspect(connection: &Connection, requests: &Receiver<InspectRequest>)
 
 pub fn play_shared(
     identity: AgentIdentity,
+    logs: Arc<GameLog>,
     mut update: impl FnMut(Option<(ActRequest, Sender<u16>, Option<uuid::Uuid>)>),
     stopped: impl Fn() -> bool,
     pairing_notice: impl Fn(&str),
     inspect: &Receiver<InspectRequest>,
 ) -> Result<(), ClientError> {
-    let mut connection = Connection::new(identity, &pairing_notice);
+    let mut connection = Connection::new(identity, &pairing_notice, logs);
     let mut pending = None;
     let mut refresh = true;
     while !stopped() {
@@ -171,6 +174,9 @@ struct Connection<'a> {
     last_notice: Option<(String, Option<String>)>,
     changes: Option<tonic::Streaming<protobuf::GameChange>>,
     pairing_notice: &'a dyn Fn(&str),
+    logs: Arc<GameLog>,
+    log_sequence: u64,
+    log_play_id: Option<String>,
 }
 
 struct Signing {
@@ -179,7 +185,7 @@ struct Signing {
 }
 
 impl<'a> Connection<'a> {
-    fn new(identity: AgentIdentity, pairing_notice: &'a dyn Fn(&str)) -> Self {
+    fn new(identity: AgentIdentity, pairing_notice: &'a dyn Fn(&str), logs: Arc<GameLog>) -> Self {
         Self {
             address: identity.address,
             transport: OnceCell::new(),
@@ -188,6 +194,9 @@ impl<'a> Connection<'a> {
             last_notice: None,
             changes: None,
             pairing_notice,
+            logs,
+            log_sequence: 0,
+            log_play_id: None,
         }
     }
 
@@ -198,6 +207,8 @@ impl<'a> Connection<'a> {
 
     fn refresh_signing(&mut self) -> Result<ToolResult, ClientError> {
         self.changes = None;
+        self.log_sequence = 0;
+        self.log_play_id = None;
         let key_id = self.credential.id().to_owned();
         let mut result = self.grpc(|runtime, mut client| {
             runtime.block_on(client.challenge(protobuf::ChallengeRequest { key_id }))
@@ -265,12 +276,13 @@ impl<'a> Connection<'a> {
 
 pub fn play(
     identity: AgentIdentity,
+    logs: Arc<GameLog>,
     mut choose: impl FnMut(ActRequest, &mut dyn FnMut()) -> Option<u16>,
     stopped: impl Fn() -> bool,
     pairing_notice: impl Fn(&str),
     inspect: &Receiver<InspectRequest>,
 ) -> Result<(), ClientError> {
-    let mut connection = Connection::new(identity, &pairing_notice);
+    let mut connection = Connection::new(identity, &pairing_notice, logs);
 
     while !stopped() {
         let session = match connection.request(ControlCommand {
@@ -426,20 +438,71 @@ impl Connection<'_> {
                     .into_inner(),
             );
         }
-        let (runtime, _) = self.transport.get().expect("transport was initialized");
-        let stream = self.changes.as_mut().expect("subscription was initialized");
-        match runtime.block_on(async { tokio::time::timeout(timeout, stream.message()).await }) {
-            Err(_) => Ok(false),
-            Ok(Ok(Some(_))) => Ok(true),
-            Ok(result) => {
-                self.changes = None;
-                Err(Box::new(
-                    result
-                        .err()
-                        .unwrap_or_else(|| tonic::Status::unavailable("game change stream ended")),
-                )
-                .into())
+        let message = {
+            let (runtime, _) = self.transport.get().expect("transport was initialized");
+            let stream = self.changes.as_mut().expect("subscription was initialized");
+            match runtime.block_on(async { tokio::time::timeout(timeout, stream.message()).await })
+            {
+                Err(_) => return Ok(false),
+                Ok(Ok(Some(change))) => change,
+                Ok(result) => {
+                    self.changes = None;
+                    return Err(Box::new(result.err().unwrap_or_else(|| {
+                        tonic::Status::unavailable("game change stream ended")
+                    }))
+                    .into());
+                }
             }
+        };
+        Ok(self.handle_change(message))
+    }
+
+    fn handle_change(&mut self, change: protobuf::GameChange) -> bool {
+        if change.commands.is_empty() {
+            return true;
+        }
+        let refresh = change
+            .commands
+            .iter()
+            .any(|command| command.tool == ToolKind::Observe as i32);
+        if change
+            .commands
+            .iter()
+            .any(|command| command.tool == ToolKind::Logs as i32)
+        {
+            self.fetch_logs();
+        }
+        refresh
+    }
+
+    fn fetch_logs(&mut self) {
+        for _ in 0..2 {
+            let result = match self.call(protobuf::logs(self.log_sequence)) {
+                Ok(result) if result.status == "ready" => result,
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::debug!(%error, "could not read game logs");
+                    return;
+                }
+            };
+            let play_id = result.play_id.map(|id| id.to_string());
+            if play_id.is_some() && self.log_play_id != play_id {
+                self.log_play_id = play_id;
+                self.log_sequence = 0;
+                if result.logs.is_empty() {
+                    continue;
+                }
+            }
+            let mut latest = self.log_sequence;
+            for line in &result.logs {
+                latest = latest.max(line.sequence);
+            }
+            if let Some(sequence) = result.log_sequence {
+                latest = latest.max(sequence);
+            }
+            self.log_sequence = latest;
+            self.logs.record(self.log_play_id.as_deref(), &result.logs);
+            return;
         }
     }
 
@@ -501,11 +564,19 @@ mod tests {
             ) -> Result<Response<Self::WatchStream>, Status> {
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 tokio::spawn(async move {
-                    tx.send(Ok(protobuf::GameChange { revision: 7 }))
-                        .await
-                        .unwrap();
+                    tx.send(Ok(protobuf::GameChange {
+                        revision: 7,
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap();
                     tokio::time::sleep(Duration::from_millis(100)).await;
-                    let _ = tx.send(Ok(protobuf::GameChange { revision: 8 })).await;
+                    let _ = tx
+                        .send(Ok(protobuf::GameChange {
+                            revision: 8,
+                            ..Default::default()
+                        }))
+                        .await;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 });
                 Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
@@ -571,7 +642,7 @@ mod tests {
                 });
         });
 
-        let mut connection = Connection::new(identity, &|_| {});
+        let mut connection = Connection::new(identity, &|_| {}, Arc::new(GameLog::detached()));
         connection.refresh_signing().unwrap();
         assert_eq!(
             connection
@@ -589,6 +660,127 @@ mod tests {
         stop.send(()).unwrap();
         server.join().unwrap();
     }
+
+    #[test]
+    fn change_event_with_logs_fetches_and_records_game_log() {
+        use prost::Message;
+        use protobuf::game_control_server::{GameControl, GameControlServer};
+        use tonic::{Request, Response, Status};
+
+        struct TestGame {
+            key: [u8; 32],
+        }
+
+        #[tonic::async_trait]
+        impl GameControl for TestGame {
+            type WatchStream =
+                tokio_stream::wrappers::ReceiverStream<Result<protobuf::GameChange, Status>>;
+
+            async fn watch(
+                &self,
+                _: Request<protobuf::SignedCommand>,
+            ) -> Result<Response<Self::WatchStream>, Status> {
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                tokio::spawn(async move {
+                    tx.send(Ok(protobuf::GameChange {
+                        revision: 1,
+                        commands: vec![protobuf::ControlCommand {
+                            tool: ToolKind::Logs as i32,
+                            arguments: None,
+                        }],
+                    }))
+                    .await
+                    .unwrap();
+                });
+                Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+                    rx,
+                )))
+            }
+            async fn challenge(
+                &self,
+                _: Request<protobuf::ChallengeRequest>,
+            ) -> Result<Response<protobuf::ControlResult>, Status> {
+                Ok(Response::new(protobuf::ControlResult {
+                    status: protobuf::ControlStatus::Challenge as i32,
+                    epoch: Some("0123456789abcdef0123456789abcdef".into()),
+                    sequence: Some(0),
+                    ..Default::default()
+                }))
+            }
+            async fn execute(
+                &self,
+                request: Request<protobuf::SignedCommand>,
+            ) -> Result<Response<protobuf::ControlResult>, Status> {
+                let request = request.into_inner();
+                let number = request.sequence.to_string();
+                let mut message =
+                    format!("0123456789abcdef0123456789abcdef\n{number}\n").into_bytes();
+                let command = request.command.unwrap();
+                message.extend_from_slice(&command.encode_to_vec());
+                ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, self.key)
+                    .verify(&message, &request.signature)
+                    .map_err(|_| Status::unauthenticated("invalid signature"))?;
+                assert_eq!(command.tool, ToolKind::Logs as i32);
+                let args = command.arguments.unwrap();
+                assert_eq!(args.log_after, Some(0));
+                Ok(Response::new(protobuf::ControlResult {
+                    status: protobuf::ControlStatus::Ready as i32,
+                    play_id: Some("11111111-2222-3333-4444-555555555555".into()),
+                    logs: vec![protobuf::LogLine {
+                        sequence: 1,
+                        source: protobuf::LogSource::Battle as i32,
+                        text: "WorldTurnEndedEvent".into(),
+                    }],
+                    log_sequence: Some(1),
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let listener = std::net::TcpListener::bind((DEFAULT_ADDRESS.ip(), 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let identity = AgentIdentity::load(address, Some(&"02".repeat(32))).unwrap();
+        let service = TestGame {
+            key: identity.credential.public_key().try_into().unwrap(),
+        };
+        let (stop, shutdown) = tokio::sync::oneshot::channel::<()>();
+        let server = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let incoming = tokio_stream::wrappers::TcpListenerStream::new(
+                        tokio::net::TcpListener::from_std(listener).unwrap(),
+                    );
+                    tonic::transport::Server::builder()
+                        .add_service(GameControlServer::new(service))
+                        .serve_with_incoming_shutdown(incoming, async {
+                            let _ = shutdown.await;
+                        })
+                        .await
+                        .unwrap()
+                });
+        });
+
+        let logs = Arc::new(GameLog::detached());
+        let mut connection = Connection::new(identity, &|_| {}, Arc::clone(&logs));
+        connection.refresh_signing().unwrap();
+        assert!(!connection.wait_for_change(Duration::from_secs(1)).unwrap());
+        assert_eq!(connection.log_sequence, 1);
+        assert_eq!(
+            logs.entries()
+                .into_iter()
+                .map(|entry| entry.text)
+                .collect::<Vec<_>>(),
+            vec!["WorldTurnEndedEvent"]
+        );
+        drop(connection);
+        stop.send(()).unwrap();
+        server.join().unwrap();
+    }
+
     #[test]
     fn shared_client_refreshes_on_push_and_accepts_actions_while_idle() {
         use protobuf::game_control_server::{GameControl, GameControlServer};
@@ -625,6 +817,7 @@ mod tests {
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 tx.send(Ok(protobuf::GameChange {
                     revision: self.revision.load(Ordering::SeqCst),
+                    ..Default::default()
                 }))
                 .await
                 .unwrap();
@@ -719,6 +912,7 @@ mod tests {
             let (_inspect, requests) = mpsc::channel();
             play_shared(
                 AgentIdentity::load(address, None).unwrap(),
+                Arc::new(GameLog::detached()),
                 |frame| {
                     if let Some(frame) = frame {
                         let _ = updates.send(frame);
@@ -746,7 +940,10 @@ mod tests {
         );
         revision.store(2, Ordering::SeqCst);
         subscribers.lock().unwrap()[0]
-            .try_send(Ok(protobuf::GameChange { revision: 2 }))
+            .try_send(Ok(protobuf::GameChange {
+                revision: 2,
+                ..Default::default()
+            }))
             .unwrap();
         let second = frames.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(second.0.turn, 2);

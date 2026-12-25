@@ -790,6 +790,30 @@ pub struct ToolResult {
     pub report: Option<String>,
     pub play_id: Option<uuid::Uuid>,
     pub inspected: Vec<Inspected>,
+    pub logs: Vec<LogLine>,
+    pub log_sequence: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogSource {
+    World,
+    Battle,
+}
+
+impl LogSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::World => "world",
+            Self::Battle => "battle",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogLine {
+    pub sequence: u64,
+    pub source: LogSource,
+    pub text: String,
 }
 
 #[derive(Debug)]

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use gallean_agent::protocol::{ActRequest, Inspected, Phase};
+use gallean_agent::protocol::{ActRequest, Inspected, LogSource, Phase};
 use gpui_kit::component::accordion::Accordion;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -25,6 +25,7 @@ use crate::decision::{
     action_question_for, ask_chat, ask_model, match_action, match_kind, next_question, ChatMessage,
     NextQuestion, MAX_CHAT_MESSAGE_CHARS, MAX_CHAT_TURNS,
 };
+use gallean_agent::game_log::GameLog;
 
 struct Incoming {
     request: ActRequest,
@@ -76,6 +77,31 @@ enum Screen {
     Chat,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogFilter {
+    All,
+    World,
+    Battle,
+}
+
+impl LogFilter {
+    fn title(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::World => "World",
+            Self::Battle => "Battle",
+        }
+    }
+
+    fn includes(self, source: LogSource) -> bool {
+        match self {
+            Self::All => true,
+            Self::World => source == LogSource::World,
+            Self::Battle => source == LogSource::Battle,
+        }
+    }
+}
+
 struct ChatLine {
     role: &'static str,
     text: String,
@@ -99,6 +125,9 @@ struct Desk {
     history: Vec<gallean_agent::memory::TurnNote>,
     note: String,
     log_open: bool,
+    logs: Arc<GameLog>,
+    logs_open: bool,
+    logs_filter: LogFilter,
     chat: Vec<ChatLine>,
     chat_pending: Option<Receiver<Result<String, String>>>,
     chat_input: Option<Entity<InputState>>,
@@ -112,6 +141,7 @@ impl Desk {
         notice: Arc<Mutex<String>>,
         lines: Arc<Mutex<VecDeque<String>>>,
         inspect: Sender<InspectRequest>,
+        logs: Arc<GameLog>,
         address: String,
         model: String,
         autoplay: bool,
@@ -152,6 +182,9 @@ impl Desk {
             history: Vec::new(),
             note: String::new(),
             log_open: false,
+            logs,
+            logs_open: false,
+            logs_filter: LogFilter::All,
             chat: Vec::new(),
             chat_pending: None,
             chat_input: None,
@@ -596,6 +629,17 @@ impl Render for Desk {
                                             cx.notify();
                                         });
                                     })
+                            })
+                            .child({
+                                let view = view.clone();
+                                Button::new("show-logs").label("Show logs").on_click(
+                                    move |_, _, cx| {
+                                        view.update(cx, |desk, cx| {
+                                            desk.logs_open = true;
+                                            cx.notify();
+                                        });
+                                    },
+                                )
                             }),
                     ),
             );
@@ -800,6 +844,87 @@ impl Render for Desk {
                             .child(stepper)
                             .child(content)
                             .child(footer),
+                    ),
+            );
+        }
+        if self.logs_open {
+            let entries = self
+                .logs
+                .entries()
+                .into_iter()
+                .filter(|entry| self.logs_filter.includes(entry.source))
+                .collect::<Vec<_>>();
+            let text = if entries.is_empty() {
+                "No logs yet.".to_owned()
+            } else {
+                entries
+                    .iter()
+                    .map(|entry| format!("[{}] {}", entry.source.as_str(), entry.text))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let mut filters = div().flex().gap_2();
+            for filter in [LogFilter::All, LogFilter::World, LogFilter::Battle] {
+                let filter_view = view.clone();
+                let mut button = Button::new(filter.title()).label(filter.title());
+                if self.logs_filter == filter {
+                    button = button.primary();
+                }
+                filters = filters.child(button.on_click(move |_, _, cx| {
+                    filter_view.update(cx, |desk, cx| {
+                        desk.logs_filter = filter;
+                        cx.notify();
+                    });
+                }));
+            }
+            let close = view.clone();
+            column = column.child(
+                div()
+                    .id("logs-overlay")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui_kit::hsla(0., 0., 0., 0.5))
+                    .occlude()
+                    .child(
+                        div()
+                            .id("logs-modal")
+                            .occlude()
+                            .w(px(720.))
+                            .h(px(560.))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_4()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().child("Logs"))
+                                    .child(filters),
+                            )
+                            .child(
+                                div()
+                                    .id("logs-body")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .child(text),
+                            )
+                            .child(Button::new("close-logs").label("Close").on_click(
+                                move |_, _, cx| {
+                                    close.update(cx, |desk, cx| {
+                                        desk.logs_open = false;
+                                        cx.notify();
+                                    });
+                                },
+                            )),
                     ),
             );
         }
@@ -1116,6 +1241,8 @@ pub fn run(
 
     let (tx, rx) = mpsc::channel();
     let (inspect_tx, inspect_jobs) = mpsc::channel::<InspectRequest>();
+    let logs = Arc::new(GameLog::open());
+    let worker_logs = Arc::clone(&logs);
     let stopped = Arc::new(AtomicBool::new(false));
     let worker_stopped = Arc::clone(&stopped);
     let address = identity.address.to_string();
@@ -1131,6 +1258,7 @@ pub fn run(
         let result = if autoplay {
             client::play(
                 identity,
+                worker_logs,
                 |request, service| {
                     let (reply, selection) = mpsc::channel();
                     tx.send(Some(Incoming {
@@ -1155,6 +1283,7 @@ pub fn run(
         } else {
             client::play_shared(
                 identity,
+                worker_logs,
                 |snapshot| {
                     let _ = tx.send(snapshot.map(|(request, reply, play_id)| Incoming {
                         request,
@@ -1192,10 +1321,13 @@ pub fn run(
                 let notice = Arc::clone(&pairing_notice);
                 let lines = Arc::clone(&lines);
                 let inspect = inspect_tx.clone();
+                let logs = Arc::clone(&logs);
                 let address = window_address.clone();
                 let model = model.clone();
                 cx.new(move |cx| {
-                    Desk::new(turns, notice, lines, inspect, address, model, autoplay, cx)
+                    Desk::new(
+                        turns, notice, lines, inspect, logs, address, model, autoplay, cx,
+                    )
                 })
             },
         )

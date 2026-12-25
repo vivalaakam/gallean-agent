@@ -686,6 +686,23 @@ pub fn decode_result(result: ControlResult) -> ProtocolResult<model::ToolResult>
             .play_id
             .and_then(|id| uuid::Uuid::parse_str(&id).ok()),
         inspected,
+        logs: result
+            .logs
+            .into_iter()
+            .map(|line| {
+                let source = match LogSource::try_from(line.source) {
+                    Ok(LogSource::Battle) => model::LogSource::Battle,
+                    Ok(LogSource::World) | Ok(LogSource::Unspecified) => model::LogSource::World,
+                    Err(_) => return Err(fail("unknown log source")),
+                };
+                Ok(model::LogLine {
+                    sequence: line.sequence,
+                    source,
+                    text: line.text,
+                })
+            })
+            .collect::<ProtocolResult<_>>()?,
+        log_sequence: result.log_sequence,
     })
 }
 
@@ -706,6 +723,16 @@ pub fn act(nonce: u64, command: u16) -> ControlCommand {
         arguments: Some(ControlArguments {
             nonce: Some(nonce),
             command: Some(u32::from(command)),
+            ..Default::default()
+        }),
+    }
+}
+
+pub fn logs(after: u64) -> ControlCommand {
+    ControlCommand {
+        tool: ToolKind::Logs as i32,
+        arguments: Some(ControlArguments {
+            log_after: Some(after),
             ..Default::default()
         }),
     }
@@ -969,6 +996,12 @@ mod tests {
                 id: "potion".into(),
                 text: "Healing".into(),
             }],
+            logs: vec![LogLine {
+                sequence: 4,
+                source: LogSource::World as i32,
+                text: "WorldTurnEndedEvent".into(),
+            }],
+            log_sequence: Some(4),
             ..Default::default()
         })
         .unwrap();
@@ -976,6 +1009,9 @@ mod tests {
         assert!(result.play_id.is_some());
         assert_eq!(result.inspected[0].kind, "unit");
         assert_eq!(result.inspected[1].id, "potion");
+        assert_eq!(result.logs[0].text, "WorldTurnEndedEvent");
+        assert_eq!(result.logs[0].source, model::LogSource::World);
+        assert_eq!(result.log_sequence, Some(4));
         assert!(decode_result(ControlResult::default()).is_err());
         assert!(decode_result(ControlResult {
             status: ControlStatus::Ready as i32,
